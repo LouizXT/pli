@@ -81,7 +81,9 @@ export interface FakeOptions {
   /** insert n번째(1부터)에 일어날 일 */
   insertFault?: (n: number) => "lost" | "5xx-applied" | "5xx-not-applied" | "rate" | "manual-sort" | undefined;
   /** 이미 있는 내 플레이리스트 */
-  playlists?: { id: string; description: string; videoIds?: string[] }[];
+  playlists?: { id: string; description: string; title?: string; videoIds?: string[] }[];
+  /** playlistItems DELETE n번째(1부터)에 일어날 일. lost: 지워졌지만 응답을 못 받음, 5xx-not-applied: 지워지지 않았는데 5xx, 404: 이미 없음 */
+  deleteFault?: (n: number) => "lost" | "5xx-applied" | "5xx-not-applied" | "rate" | "quota" | "404" | undefined;
   /** playlists.insert n번째(1부터)에 일어날 일. lost: 만들어졌지만 응답을 못 받음 */
   createFault?: (n: number) => "lost" | "5xx-applied" | "5xx-not-applied" | undefined;
   /** 새로 만든 플레이리스트가 목록 조회에 처음 몇 번은 안 보이는 지연 */
@@ -105,10 +107,18 @@ export function fakeYouTube(videos: VideoInfo[], searchMap: Record<string, strin
   const searchQueries: string[] = [];
   const channelQueries: string[] = [];
   const posts: Post[] = [];
-  const lists = new Map<string, { description: string; videoIds: string[]; hiddenUntil?: number }>();
+  const lists = new Map<string, { description: string; videoIds: string[]; title?: string; hiddenUntil?: number; ids?: string[] }>();
+  const deletedItems: string[] = [];
+  let deletes = 0;
+  /** 항목 id: 처음 보인 순서대로 매기고, 넣고 지워도 바뀌지 않는다(테스트가 videoIds를 직접 바꿔도 길이가 다르면 새로 매긴다) */
+  let itemSeq = 0;
+  const itemIdsOf = (l: { videoIds: string[]; ids?: string[] }): string[] => {
+    if (!l.ids || l.ids.length !== l.videoIds.length) l.ids = l.videoIds.map((v) => `it:${v}#${++itemSeq}`);
+    return l.ids;
+  };
   let listReads = 0;
   let creates = 0;
-  for (const p of opts.playlists ?? []) lists.set(p.id, { description: p.description, videoIds: [...(p.videoIds ?? [])] });
+  for (const p of opts.playlists ?? []) lists.set(p.id, { description: p.description, videoIds: [...(p.videoIds ?? [])], ...(p.title !== undefined ? { title: p.title } : {}) });
   let searches = 0;
   let inserts = 0;
   const err = (status: number, reason: string, details?: string) =>
@@ -165,7 +175,11 @@ export function fakeYouTube(videos: VideoInfo[], searchMap: Record<string, strin
     }
     if (path === "playlists" && method === "GET") {
       listReads++;
-      return ok({ items: [...lists].filter(([, l]) => listReads > (l.hiddenUntil ?? 0)).map(([id, l]) => ({ id, snippet: { description: l.description } })) });
+      return ok({
+        items: [...lists]
+          .filter(([, l]) => listReads > (l.hiddenUntil ?? 0))
+          .map(([id, l]) => ({ id, snippet: { title: l.title ?? id, description: l.description }, contentDetails: { itemCount: l.videoIds.length } })),
+      });
     }
     if (path === "playlists" && method === "POST") {
       creates++;
@@ -180,7 +194,14 @@ export function fakeYouTube(videos: VideoInfo[], searchMap: Record<string, strin
     }
     if (path === "playlistItems" && method === "GET") {
       const l = lists.get(url.searchParams.get("playlistId") ?? "");
-      return l ? ok({ items: l.videoIds.map((videoId) => ({ contentDetails: { videoId } })) }) : err(404, "playlistNotFound");
+      if (!l) return err(404, "playlistNotFound");
+      const size = Number(url.searchParams.get("maxResults") ?? 5);
+      const from = Number(url.searchParams.get("pageToken") ?? 0);
+      const ids = itemIdsOf(l);
+      return ok({
+        ...(from + size < l.videoIds.length ? { nextPageToken: String(from + size) } : {}),
+        items: l.videoIds.slice(from, from + size).map((videoId, i) => ({ id: ids[from + i], contentDetails: { videoId } })),
+      });
     }
     if (path === "playlistItems" && method === "POST") {
       inserts++;
@@ -194,15 +215,42 @@ export function fakeYouTube(videos: VideoInfo[], searchMap: Record<string, strin
       const vid = b.snippet.resourceId.videoId;
       if (fault === "5xx-not-applied") return err(503, "backendError");
       if (l.videoIds.includes(vid)) return err(409, "videoAlreadyInPlaylist");
-      if (b.snippet.position !== undefined) l.videoIds.splice(b.snippet.position, 0, vid);
-      else l.videoIds.push(vid);
+      const ids = itemIdsOf(l);
+      if (b.snippet.position !== undefined) {
+        l.videoIds.splice(b.snippet.position, 0, vid);
+        ids.splice(b.snippet.position, 0, `it:${vid}#${++itemSeq}`);
+      } else {
+        l.videoIds.push(vid);
+        ids.push(`it:${vid}#${++itemSeq}`);
+      }
       if (fault === "lost") throw new TypeError("network"); // 넣어졌지만 응답을 못 받음
       if (fault === "5xx-applied") return err(500, "backendError");
       return ok({ id: "item" });
     }
+    if (path === "playlistItems" && method === "DELETE") {
+      deletes++;
+      const itemId = url.searchParams.get("id") ?? "";
+      const fault = opts.deleteFault?.(deletes);
+      if (fault === "quota") return err(403, "quotaExceeded");
+      if (fault === "rate") return err(403, "rateLimitExceeded");
+      if (fault === "5xx-not-applied") return err(503, "backendError");
+      if (fault === "404") return err(404, "playlistItemNotFound");
+      for (const l of lists.values()) {
+        const ids = itemIdsOf(l);
+        const at = ids.indexOf(itemId);
+        if (at < 0) continue;
+        l.videoIds.splice(at, 1);
+        ids.splice(at, 1);
+        deletedItems.push(itemId);
+        if (fault === "lost") throw new TypeError("network");
+        if (fault === "5xx-applied") return err(500, "backendError");
+        return new Response(null, { status: 204 });
+      }
+      return err(404, "playlistItemNotFound");
+    }
     return err(400, "unexpected");
   };
-  return { fetch: fetchFn, calls, posts, searchQueries, channelQueries, lists, searchCount: () => searches, insertCalls: () => inserts, postsTo: (p: string) => posts.filter((x) => x.path === p) };
+  return { fetch: fetchFn, calls, posts, deletedItems, deleteCount: () => deletes, deleteCalls: () => calls.filter((c) => c.method === "DELETE"), searchQueries, channelQueries, lists, searchCount: () => searches, insertCalls: () => inserts, postsTo: (p: string) => posts.filter((x) => x.path === p) };
 }
 
 export function fakeSpotify(tracks: SourceItem[], over: { me?: string; owner?: string; name?: string; skipped?: number } = {}): SpotifySource {

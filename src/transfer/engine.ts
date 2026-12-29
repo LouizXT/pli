@@ -1,12 +1,13 @@
 import { isArtTrack, isOfficialAudio, parseArtTrackDescription, type VideoInfo } from "../core/art-track.ts";
 import { RULES_VERSION, closest, decide, normalizeText, splitTitle, type Evaluation, type Verdict } from "../core/match.ts";
 import { LATER_METHODS, artistsOf, laterQuery, titlesOf, topicQuery, type LaterMethod } from "../core/names.ts";
-import { SpotifyApiError, SpotifyAuthError } from "../web/spotify-api.ts";
 import { nextPacificMidnight } from "../web/quota.ts";
 import { NotAudioError, addAudio } from "./add-audio.ts";
+import { type Extra, inspectPlaylist, listExtras } from "./inspect.ts";
+import { RETRIES, Stop, backoff, toStopReason } from "./stop.ts";
 import type { JobRecord, TrackRecord, TransferStore } from "./store.ts";
 import { MAX_SEARCHES, SETTLED, emptyCounts, emptyStats, type Counts, type Method, type SourceItem, type Stats, type StopReason, type TrackStatus } from "./types.ts";
-import { YouTubeError, hasMarker, markerFor, sanitizeCode, type YouTube, type YtHttp } from "./youtube.ts";
+import { YouTubeError, hasMarker, markerFor, type PlaylistEntry, type YouTube, type YtHttp } from "./youtube.ts";
 
 export interface SpotifySource {
   /** 로그인한 사용자의 Spotify id */
@@ -52,21 +53,11 @@ export interface RunResult {
   stats: Stats;
   /** 이 작업(대상 YouTube 플레이리스트 id 포함). 끝난 작업은 저장 값이 지워져서, 못 찾은 곡에 링크로 넣을 때 되살리는 데 쓴다. */
   job?: JobRecord;
+  /** 가져온 목록에 이어 쓴 작업이고 검사까지 갔을 때만: 곡에 배정되지 않고 목록에 남은 영상 */
+  extras?: Extra[];
 }
 
-class Stop extends Error {
-  readonly reason: StopReason;
-  readonly resetAt?: number;
-  constructor(reason: StopReason, resetAt?: number) {
-    super(reason);
-    this.reason = reason;
-    if (resetAt !== undefined) this.resetAt = resetAt;
-  }
-}
 class SearchLimit extends Error {}
-
-const RETRIES = 3;
-const backoff = (n: number) => 1000 * 2 ** n;
 
 /** 가수 채널의 업로드 목록: 본제목 → 영상 id들 */
 type UploadIndex = Map<string, string[]>;
@@ -109,42 +100,11 @@ const tally = (ctx: Ctx, code: string) => {
 };
 const resetAt = (ctx: Ctx) => nextPacificMidnight(ctx.deps.now());
 
-/** 멈춘 이유를 담은 Stop으로 바꾼다. 화면·진단에 쓸 짧은 오류 코드도 남긴다(영문·숫자·`_-.`뿐). */
-function toStop(ctx: Ctx, e: unknown): Stop {
-  if (e instanceof Stop) return e;
-  if (e instanceof YouTubeError) {
-    ctx.stats.lastError = e.code;
-    switch (e.kind) {
-      case "quota":
-        return new Stop("quota", resetAt(ctx));
-      case "auth":
-        return new Stop("auth");
-      case "no-channel":
-        return new Stop("no-channel");
-      case "not-enabled":
-        return new Stop("api-disabled");
-      case "permission":
-        return new Stop("permission");
-      case "rate":
-      case "server":
-      case "network":
-        return new Stop("network");
-      default:
-        return new Stop("error");
-    }
-  }
-  if (e instanceof SpotifyAuthError) {
-    ctx.stats.lastError = "sp-auth";
-    return new Stop("spotify-auth");
-  }
-  if (e instanceof SpotifyApiError) {
-    ctx.stats.lastError = `sp-${e.status}`;
-    return new Stop("error");
-  }
-  // 예상하지 못한 오류: 이름만 남긴다(메시지에는 무엇이 섞여 있을지 모른다).
-  ctx.stats.lastError = `app-${sanitizeCode(e instanceof Error ? e.name : "unknown", 30)}`;
-  return new Stop("error");
-}
+/** 멈춘 이유를 담은 Stop으로 바꾼다(stop.ts). 짧은 오류 코드는 진단 정보에 남긴다. */
+const toStop = (ctx: Ctx, e: unknown): Stop =>
+  toStopReason(e, ctx.deps.now(), (code) => {
+    ctx.stats.lastError = code;
+  });
 
 /** 다시 해도 안전한 읽기 호출. 점점 늘려 가며 최대 3번 다시 해 본다. */
 async function read<T>(ctx: Ctx, fn: () => Promise<T>, isSearch = false): Promise<T> {
@@ -182,11 +142,27 @@ interface RowExtra {
   confirmed?: boolean;
 }
 
+/** 목록에 이어 쓰는(adopted) 작업이 검사로 곡에 반영하는 항목 */
+interface Update {
+  id: string;
+  status: TrackStatus;
+  videoId?: string;
+  reviewIds?: string[];
+  clearVideo?: boolean;
+}
+
 /** 한 플레이리스트의 작업 상태(메모리). 바꿀 때마다 저장하고 진행을 알린다. */
 class Run {
   readonly rows = new Map<string, TrackRecord>();
   readonly index = new Map<string, number>();
+  /** 곡에 배정된 영상(넣었거나, 이미 들어 있는 것을 곡에 맞춘 것) */
   readonly inPlaylist = new Set<string>();
+  /** 목록의 실제 영상 순서(가져온 목록에 이어 쓸 때만). 넣을 자리를 정하는 데 쓴다. */
+  layout?: string[];
+  /** 검사에서 읽은 목록의 영상 정보(가져온 목록일 때만) */
+  readonly infos = new Map<string, VideoInfo>();
+  /** 가져온 목록 검사까지 마쳤는가 */
+  inspected = false;
   readonly ctx: Ctx;
   readonly job: JobRecord;
   readonly name: string;
@@ -231,8 +207,14 @@ class Run {
     this.progress();
   }
   /** 여러 곡을 한 번에 저장한다(진행 알림은 부르는 쪽이 한 번만). */
-  async setMany(entries: { id: string; status: TrackStatus; videoId?: string }[]) {
-    const batch = entries.map((e) => this.build(e.id, e.status, e.videoId ? { videoId: e.videoId } : {}));
+  async setMany(entries: Update[]) {
+    const batch = entries.map((e) =>
+      this.build(e.id, e.status, {
+        ...(e.videoId ? { videoId: e.videoId } : {}),
+        ...(e.reviewIds ? { reviewIds: e.reviewIds } : {}),
+        ...(e.clearVideo ? { clearVideo: true } : {}),
+      }),
+    );
     for (const r of batch) this.rows.set(r.trackId, r);
     await this.ctx.deps.store.putTracks(batch);
   }
@@ -240,6 +222,7 @@ class Run {
   positionFor(id: string): number | undefined {
     const i = this.index.get(id);
     if (i === undefined) return undefined;
+    if (this.layout) return this.adoptedPosition(i);
     let before = 0;
     let laterAdded = false;
     for (const [rid, r] of this.rows) {
@@ -251,9 +234,43 @@ class Run {
     }
     return laterAdded ? before : undefined;
   }
+  /**
+   * 가져온 목록: 목록의 실제 순서(layout) 기준. 원본 순서에서 앞쪽으로 가장 가까운 added 곡의 영상 바로 뒤,
+   * 그런 곡이 없으면 맨 앞(0), 결과가 맨 끝이면 undefined(끝에 붙이면 된다).
+   */
+  private adoptedPosition(i: number): number | undefined {
+    const layout = this.layout ?? [];
+    for (let j = i - 1; j >= 0; j--) {
+      const r = this.rows.get(this.job.order[j] ?? "");
+      if (r?.status !== "added" || !r.videoId) continue;
+      const k = layout.indexOf(r.videoId);
+      if (k < 0) continue;
+      return k + 1 >= layout.length ? undefined : k + 1;
+    }
+    return layout.length === 0 ? undefined : 0;
+  }
+  /** 넣은 영상을 layout에 반영한다(position이 없으면 끝). */
+  layoutInsert(videoId: string, position?: number) {
+    if (!this.layout) return;
+    if (position === undefined) this.layout.push(videoId);
+    else this.layout.splice(position, 0, videoId);
+  }
   settled(): boolean {
     return [...this.rows.values()].every((r) => SETTLED.has(r.status));
   }
+}
+
+/**
+ * 가져온 목록에서 곡에 배정되지 않고 남은 영상. 곡에 배정된 영상(added·duplicate·matched·adding 행의 영상)과 확인 필요 후보는 뺀다.
+ * 읽지 못한 영상 정보는 없는 영상(unavailable)으로 본다: 새로 넣은 영상은 모두 곡에 배정돼 있어 여기 오지 않는다.
+ */
+function computeExtras(run: Run): Extra[] {
+  const used = new Set<string>(run.inPlaylist);
+  for (const r of run.rows.values()) {
+    if (["added", "duplicate", "matched", "adding"].includes(r.status) && r.videoId) used.add(r.videoId);
+    if (r.status === "review") for (const id of r.reviewIds ?? []) used.add(id);
+  }
+  return listExtras(run.layout ?? [], run.infos, used);
 }
 
 // ---------- 곡 찾기 ----------
@@ -588,6 +605,7 @@ async function insertWithRetry(run: Run, trackId: string, videoId: string, ytPla
       checkPause(ctx);
       try {
         const via = await addAudio(ctx.deps.http, ctx.deps.yt, { playlistId: ytPlaylistId, videoId, ...(position !== undefined ? { position } : {}), ...(confirmed ? { confirmed: true } : {}) });
+        run.layoutInsert(videoId, position);
         return { kind: "added", via };
       } catch (e) {
         if (e instanceof Stop) throw e;
@@ -608,7 +626,10 @@ async function insertWithRetry(run: Run, trackId: string, videoId: string, ytPla
         if (e.outcomeUnknown) {
           unknown = true;
           const present = await read(ctx, () => ctx.deps.yt.playlistVideoIds(ytPlaylistId));
-          if (present.includes(videoId)) return { kind: "added" };
+          if (present.includes(videoId)) {
+            if (run.layout) run.layout = present; // 방금 읽은 목록이 실제 순서다
+            return { kind: "added" };
+          }
           unknown = false;
         }
         if (++failures > RETRIES) throw new Stop("network");
@@ -645,14 +666,29 @@ async function applyInsert(run: Run, trackId: string, videoId: string, r: Insert
   }
 }
 
+/**
+ * 가져온 목록: 넣으려는 영상이 이미 목록에 있고 어느 곡에도 배정되지 않았으면 다시 넣지 않아도 된다.
+ * videos.list를 새로 읽어 아트 트랙이거나(사람이 고른 경우에는 공식 음원도) 통과하면 어느 검사로 통과했는지를 돌려준다. 아니면 undefined(기존 넣기 흐름이 거부한다).
+ */
+async function listedAudio(run: Run, videoId: string, confirmed: boolean): Promise<"art" | "official" | undefined> {
+  if (!run.layout?.includes(videoId) || run.inPlaylist.has(videoId)) return undefined;
+  const ctx = run.ctx;
+  const video = (await read(ctx, () => ctx.deps.yt.videos([videoId]))).find((v) => v.id === videoId);
+  if (!video) return undefined;
+  if (isArtTrack(video).ok) return "art";
+  return confirmed && isOfficialAudio(video) ? "official" : undefined;
+}
+
 async function addRow(run: Run, track: SourceItem, ytPlaylistId: string) {
   const row = run.rows.get(track.id);
   const videoId = row?.videoId;
   if (!row || !videoId) return;
   if (run.inPlaylist.has(videoId)) return run.set(track.id, "duplicate", { videoId });
-  await run.set(track.id, "adding", { videoId });
   // 사람이 골라 둔 곡만 confirmed다(저장된 표시). 자동 경로는 true가 될 수 없다.
   const confirmed = row.confirmed === true;
+  const listed = await listedAudio(run, videoId, confirmed);
+  if (listed) return applyInsert(run, track.id, videoId, { kind: "added", via: listed }, confirmed);
+  await run.set(track.id, "adding", { videoId });
   await applyInsert(run, track.id, videoId, await insertWithRetry(run, track.id, videoId, ytPlaylistId, confirmed), confirmed);
 }
 
@@ -738,6 +774,11 @@ export interface RunOptions {
   playlistId: string;
   /** 사용자가 "플레이리스트를 만들고 곡을 넣어요"를 확인했는가. false면 아무 쓰기도 하지 않고 거부한다. */
   confirmed: boolean;
+  /**
+   * 앱에서 가져온 YouTube 플레이리스트에 이어 쓴다: 새 플레이리스트를 만들지 않고 설명란도 바꾸지 않으며,
+   * 이미 들어 있는 맞는 음원은 그대로 두고 빠진 곡만 찾아 넣는다. 저장된 작업이 이미 가져온 목록 작업이면(job.adopted) 없어도 이어진다.
+   */
+  adoptYtPlaylistId?: string;
 }
 
 async function ensureChannel(ctx: Ctx, job: JobRecord | undefined): Promise<string> {
@@ -745,6 +786,62 @@ async function ensureChannel(ctx: Ctx, job: JobRecord | undefined): Promise<stri
   if (!id) throw new Stop("no-channel");
   if (job && job.channelId !== id) throw new Stop("account-changed");
   return id;
+}
+
+/**
+ * 가져온 목록 검사를 곡 상태에 반영한다(저장은 한 번에). 이미 added인 곡의 영상은 다른 곡에 배정하지 않는다.
+ * 끝나지 않은 곡과 음원 못 찾음에만 반영한다: matched → added, 이미 쓴 영상 → duplicate, 확인 필요 → review(기존 후보와 합침).
+ * 사람이 고른 곡(confirmed인 matched·adding)과 건너뜀은 건드리지 않는다. 못 찾은 곡(missing)은 그대로 두어 기존 찾기 흐름을 탄다.
+ * 곡에 배정된 영상만 inPlaylist에 넣는다. YouTube에는 아무것도 쓰지 않는다.
+ */
+async function inspectInto(run: Run, tracks: SourceItem[], layout: string[]) {
+  const ctx = run.ctx;
+  const listed = [...new Set(layout)];
+  const videos = listed.length > 0 ? await read(ctx, () => ctx.deps.yt.videos(listed)) : [];
+  for (const v of videos) run.infos.set(v.id, v);
+  const taken = new Set<string>();
+  for (const r of run.rows.values()) if ((r.status === "added" || r.status === "duplicate") && r.videoId) taken.add(r.videoId);
+  const open = tracks.filter((t) => {
+    const r = run.rows.get(t.id);
+    return !!r && ["pending", "retry", "review", "matched", "not_found"].includes(r.status) && !(r.status === "matched" && r.confirmed);
+  });
+  // 이미 넣은 곡의 영상(taken)은 다른 곡에 배정하지 않는다: 같은 곡이 원본에 새로 생겼으면 검색 없이 duplicate가 된다.
+  const ins = inspectPlaylist(open, listed, videos, taken);
+  const updates: Update[] = [];
+  for (const t of open) {
+    const row = run.rows.get(t.id);
+    if (!row) continue;
+    const m = ins.matched.get(t.id);
+    const d = ins.duplicates.get(t.id);
+    const rv = ins.review.get(t.id);
+    if (m) {
+      run.inPlaylist.add(m);
+      updates.push({ id: t.id, status: "added", videoId: m });
+    } else if (d) {
+      run.inPlaylist.add(d);
+      updates.push({ id: t.id, status: "duplicate", videoId: d });
+    } else if (rv) {
+      const prev = row.status === "matched" && row.videoId ? [row.videoId] : [];
+      updates.push({ id: t.id, status: "review", reviewIds: [...new Set([...rv, ...(row.reviewIds ?? []), ...prev])], clearVideo: true });
+    }
+  }
+  await run.setMany(updates);
+  run.inspected = true;
+  for (const [k, n] of Object.entries(ins.reviewCodes)) ctx.stats.reviewCodes[k] = (ctx.stats.reviewCodes[k] ?? 0) + n;
+  const used = new Set<string>([...taken, ...ins.matched.values(), ...ins.duplicates.values(), ...[...ins.review.values()].flat()]);
+  const extras = listExtras(listed, run.infos, used);
+  const kinds = (k: Extra["kind"]) => extras.filter((e) => e.kind === k).length;
+  ctx.stats.imported = {
+    videos: listed.length,
+    matched: ins.matched.size,
+    review: ins.review.size,
+    missing: ins.missing.length,
+    duplicate: ins.duplicates.size,
+    notAudio: kinds("not_audio"),
+    official: kinds("official"),
+    otherAudio: kinds("other_audio"),
+    unavailable: kinds("unavailable"),
+  };
 }
 
 export async function runTransfer(deps: EngineDeps, opts: RunOptions): Promise<RunResult> {
@@ -778,6 +875,7 @@ export async function runTransfer(deps: EngineDeps, opts: RunOptions): Promise<R
       skippedLocal,
       repeats,
       ...(run ? { job: { ...run.job } } : {}),
+      ...(run?.inspected ? { extras: computeExtras(run) } : {}),
     };
   };
 
@@ -803,11 +901,24 @@ export async function runTransfer(deps: EngineDeps, opts: RunOptions): Promise<R
     ctx.stats.tracks = tracks.length;
 
     let job = await deps.store.getJob(opts.playlistId);
-    const channelId = await ensureChannel(ctx, job);
+    const adoptId = opts.adoptYtPlaylistId;
+    const adopted = !!adoptId || job?.adopted === true;
+    // 다른 가져온 목록으로 바꾸는 경우: 채널과 대상 확인이 모두 끝난 뒤에만 옛 작업을 지운다(확인이 실패하면 옛 작업은 그대로 남는다).
+    const switching = !!adoptId && !!job && job.ytPlaylistId !== adoptId;
+    const channelId = await ensureChannel(ctx, switching ? undefined : job);
+    const target = adopted ? (adoptId ?? job?.ytPlaylistId) : undefined;
+    if (adopted) {
+      const mine = await read(ctx, () => deps.yt.myPlaylists());
+      if (!target || !mine.some((p) => p.id === target)) throw new Stop("target-missing");
+      if (switching) {
+        await deps.store.deleteJob(opts.playlistId);
+        job = undefined;
+      }
+    }
     const now = deps.now();
     // 옛 규칙으로 끝난 작업을 이어서 하면 옛 "음원 못 찾음"·"확인 필요"·"더 찾을 곡"(시도한 방법 기록 포함)을 지우고 다시 찾는다. 넣은 곡과 사용자가 건너뛴 곡은 그대로 둔다.
     const stale = job !== undefined && job.rules !== RULES_VERSION;
-    job = { playlistId: opts.playlistId, channelId, rules: RULES_VERSION, order: tracks.map((t) => t.id), createdAt: job?.createdAt ?? now, updatedAt: now, ...(job?.ytPlaylistId ? { ytPlaylistId: job.ytPlaylistId } : {}) };
+    job = { playlistId: opts.playlistId, channelId, rules: RULES_VERSION, order: tracks.map((t) => t.id), createdAt: job?.createdAt ?? now, updatedAt: now, ...((target ?? job?.ytPlaylistId) ? { ytPlaylistId: target ?? job?.ytPlaylistId } : {}), ...(adopted ? { adopted: true as const } : {}) };
     const stored = await deps.store.listTracks(opts.playlistId);
     await deps.store.putJob(job);
     run = new Run(ctx, job, name);
@@ -825,7 +936,7 @@ export async function runTransfer(deps: EngineDeps, opts: RunOptions): Promise<R
     await run.setMany(tracks.filter((t) => !runRef.rows.has(t.id)).map((t) => ({ id: t.id, status: "pending" as const })));
     for (const r of run.rows.values()) if (r.status === "added" && r.videoId) run.inPlaylist.add(r.videoId);
 
-    // 대상 플레이리스트: 저장된 id → 설명란 표시로 찾기 → 새로 만들기
+    // 대상 플레이리스트: 저장된 id → 설명란 표시로 찾기 → 새로 만들기(가져온 목록은 항상 저장된 id가 있고, 만들지도 설명란을 바꾸지도 않는다)
     let ytId = job.ytPlaylistId;
     let present: string[] | undefined;
     if (!ytId) {
@@ -856,10 +967,17 @@ export async function runTransfer(deps: EngineDeps, opts: RunOptions): Promise<R
     const ytPlaylistId = ytId;
     for (const v of present ?? []) run.inPlaylist.add(v);
 
+    // 가져온 목록: 목록의 실제 영상과 순서를 읽는다(매번 시작할 때 다시 읽는다).
+    let entries: PlaylistEntry[] | undefined;
+    if (adopted) {
+      entries = await read(ctx, () => deps.yt.playlistEntries(ytPlaylistId));
+      run.layout = entries.map((e) => e.videoId);
+    }
+
     // 넣는 중에 끊긴 곡: 대상 플레이리스트를 읽어 있으면 added, 없으면 다시 시도할 수 있게 matched
     const adding = [...run.rows.values()].filter((r) => r.status === "adding");
     if (adding.length > 0) {
-      const ids = new Set(present ?? (await read(ctx, () => deps.yt.playlistVideoIds(ytPlaylistId))));
+      const ids = new Set(present ?? run.layout ?? (await read(ctx, () => deps.yt.playlistVideoIds(ytPlaylistId))));
       for (const r of adding) {
         if (r.videoId && ids.has(r.videoId)) {
           run.inPlaylist.add(r.videoId);
@@ -867,6 +985,8 @@ export async function runTransfer(deps: EngineDeps, opts: RunOptions): Promise<R
         } else await run.set(r.trackId, r.videoId ? "matched" : "pending");
       }
     }
+
+    if (adopted && run.layout) await inspectInto(run, tracks, run.layout);
 
     run.progress();
     // 결과를 곡 상태에 반영한다. 더 찾을 방법이 남았으면(final: false) retry로 두고 지금까지 쓴 방법과 공식 업로드 후보를 저장한다.
@@ -915,10 +1035,11 @@ export async function runTransfer(deps: EngineDeps, opts: RunOptions): Promise<R
 }
 
 /** 여러 플레이리스트를 차례로. 멈춘 이유가 finished가 아니면 거기서 멈춘다. */
-export async function runQueue(deps: EngineDeps, ids: string[], onResult?: (r: RunResult) => void): Promise<RunResult[]> {
+export async function runQueue(deps: EngineDeps, ids: string[], onResult?: (r: RunResult) => void, adopt?: Readonly<Record<string, string>>): Promise<RunResult[]> {
   const out: RunResult[] = [];
   for (const playlistId of ids) {
-    const r = await runTransfer(deps, { playlistId, confirmed: true });
+    const adoptYtPlaylistId = adopt?.[playlistId];
+    const r = await runTransfer(deps, { playlistId, confirmed: true, ...(adoptYtPlaylistId ? { adoptYtPlaylistId } : {}) });
     out.push(r);
     onResult?.(r);
     if (r.stop !== "finished") break;
@@ -1025,6 +1146,83 @@ export async function previewFirstTen(deps: EngineDeps, playlistId: string): Pro
   }
 }
 
+// ---------- 가져온 목록 검사 (읽기만 한다: 검색도, 쓰기도, 저장소 변경도 없다) ----------
+
+export interface ImportInspection {
+  name: string;
+  tracks: SourceItem[];
+  counts: { matched: number; review: number; missing: number; duplicate: number };
+  /** 목록에서 맞는 음원을 못 찾은 곡(원본 순서) */
+  missing: SourceItem[];
+  /** 확인이 필요한 곡(원본 순서) */
+  reviewTracks: SourceItem[];
+  /** 곡에 배정되지 않고 목록에 남은 영상 */
+  extras: Extra[];
+  /** 곡에 배정됐거나 확인 필요 후보인 영상 id(영상을 뺄 때 지우지 않을 것) */
+  usedIds: string[];
+  /** 지금 연결된 Google 계정의 YouTube 채널 id(영상을 뺄 때 같은 계정인지 확인하는 데 쓴다). 읽지 못했으면 빈 문자열 */
+  channelId: string;
+  stop?: StopReason;
+  resetAt?: number;
+  stats: Stats;
+}
+
+/**
+ * YouTube Music 앱으로 먼저 옮긴 플레이리스트를 원본 Spotify 목록과 비교만 한다. 오류는 던지지 않고 `stop`으로 돌려준다.
+ * 소유권 확인 → 원본 읽기 → 고른 플레이리스트가 내 목록에 있는지 확인(없으면 target-missing) → 항목·영상 읽기 → 맞춰 보기.
+ */
+export async function inspectImported(deps: EngineDeps, opts: { playlistId: string; ytPlaylistId: string }): Promise<ImportInspection> {
+  const ctx = makeCtx(deps);
+  const out: ImportInspection = { name: "", tracks: [], counts: { matched: 0, review: 0, missing: 0, duplicate: 0 }, missing: [], reviewTracks: [], extras: [], usedIds: [], channelId: "", stats: ctx.stats };
+  try {
+    const [me, pl] = await Promise.all([deps.spotify.meId(), deps.spotify.playlist(opts.playlistId)]).catch((e: unknown) => {
+      throw toStop(ctx, e);
+    });
+    out.name = pl.name;
+    if (!me || pl.ownerId !== me) throw new Stop("not-owner");
+    const src = await deps.spotify.tracks(opts.playlistId).catch((e: unknown) => {
+      throw toStop(ctx, e);
+    });
+    const seen = new Set<string>();
+    for (const t of src.tracks) {
+      if (seen.has(t.id)) continue;
+      seen.add(t.id);
+      out.tracks.push(t);
+    }
+    ctx.stats.tracks = out.tracks.length;
+    out.channelId = await ensureChannel(ctx, undefined);
+    const mine = await read(ctx, () => deps.yt.myPlaylists());
+    if (!mine.some((p) => p.id === opts.ytPlaylistId)) throw new Stop("target-missing");
+    const listed = [...new Set(await read(ctx, () => deps.yt.playlistVideoIds(opts.ytPlaylistId)))];
+    const videos = listed.length > 0 ? await read(ctx, () => deps.yt.videos(listed)) : [];
+    const ins = inspectPlaylist(out.tracks, listed, videos);
+    const used = new Set<string>([...ins.matched.values(), ...ins.duplicates.values(), ...[...ins.review.values()].flat()]);
+    out.extras = listExtras(listed, new Map(videos.map((v) => [v.id, v])), used);
+    out.usedIds = [...used];
+    out.missing = out.tracks.filter((t) => ins.missing.includes(t.id));
+    out.reviewTracks = out.tracks.filter((t) => ins.review.has(t.id));
+    out.counts = { matched: ins.matched.size, review: ins.review.size, missing: ins.missing.length, duplicate: ins.duplicates.size };
+    ctx.stats.reviewCodes = ins.reviewCodes;
+    const kinds = (k: Extra["kind"]) => out.extras.filter((e) => e.kind === k).length;
+    ctx.stats.imported = {
+      videos: listed.length,
+      matched: ins.matched.size,
+      review: ins.review.size,
+      missing: ins.missing.length,
+      duplicate: ins.duplicates.size,
+      notAudio: kinds("not_audio"),
+      official: kinds("official"),
+      otherAudio: kinds("other_audio"),
+      unavailable: kinds("unavailable"),
+    };
+  } catch (e) {
+    const s = toStop(ctx, e);
+    out.stop = s.reason;
+    if (s.resetAt !== undefined) out.resetAt = s.resetAt;
+  }
+  return out;
+}
+
 // ---------- 직접 확인 ----------
 
 export interface ReviewItem {
@@ -1105,9 +1303,17 @@ export async function resolveReview(
     if (!ytPlaylistId) return { ok: false, reason: "no-job" };
     await ensureChannel(ctx, job);
     const { videoId } = choice;
+    // 가져온 목록: 목록을 새로 읽어 순서와 들어 있는 영상을 확인한다.
+    if (job.adopted) run.layout = (await read(ctx, () => deps.yt.playlistEntries(ytPlaylistId))).map((e) => e.videoId);
     if (run.inPlaylist.has(videoId)) {
       await run.set(trackId, "duplicate", { videoId });
       return await done("duplicate");
+    }
+    // 이미 목록에 있고 어느 곡에도 배정되지 않은 영상이면 다시 넣지 않고 그 곡의 음원으로 쓴다(사람이 고른 경우라 공식 음원도 된다).
+    const listed = await listedAudio(run, videoId, true);
+    if (listed) {
+      await applyInsert(run, trackId, videoId, { kind: "added", via: listed }, true);
+      return await done("added");
     }
     const prev = row.status;
     // 사람이 고른 영상이라는 표시를 남긴다: 멈춰도 이어서 옮길 때 공식 업로드를 넣을 수 있다.
