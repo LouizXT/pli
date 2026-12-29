@@ -34,5 +34,5 @@ export const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
 
 export function makeDeps(fetchFn: AuthDeps["fetch"], now = () => 1_000_000, storage = memKV()): AuthDeps & { storage: ReturnType<typeof memKV> } {
-  return { clientId: "test-client-id", redirectUri: "http://127.0.0.1:8787/callback/spotify", storage, fetch: fetchFn, now };
+  return { clientId: "test-client-id", redirectUri: "https://louizxt.github.io/pli/callback/spotify", storage, fetch: fetchFn, now };
 }

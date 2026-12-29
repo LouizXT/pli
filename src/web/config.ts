@@ -8,7 +8,17 @@ export const GOOGLE_CLIENT_ID: string = typeof __GOOGLE_CLIENT_ID__ === "string"
 export const SPOTIFY_SCOPES = "playlist-read-private playlist-read-collaborative";
 export const GOOGLE_SCOPE = "https://www.googleapis.com/auth/youtube.force-ssl";
 
-/** 로컬 `http://127.0.0.1:8787/callback/spotify`, 배포 `https://<사용자>.github.io/pli/callback/spotify` */
-export function spotifyRedirectUri(origin: string, baseUrl: string): string {
-  return `${origin}${baseUrl}callback/spotify`;
+export const SITE_ORIGIN = "https://louizxt.github.io";
+export const SITE_BASE = "/pli/";
+export const SITE_URL = SITE_ORIGIN + SITE_BASE;
+
+/** 공식 주소(`https://louizxt.github.io/pli/`)일 때만 true. 포함 비교가 아니라 정확히 맞는지 본다. */
+export function isOfficialSite(loc: { origin: string; pathname: string }): boolean {
+  if (loc.origin !== SITE_ORIGIN) return false;
+  return loc.pathname === SITE_BASE.slice(0, -1) || loc.pathname.startsWith(SITE_BASE);
+}
+
+/** Spotify 로그인 뒤 돌아올 주소. 언제나 공식 주소다. */
+export function spotifyRedirectUri(): string {
+  return `${SITE_URL}callback/spotify`;
 }

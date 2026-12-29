@@ -42,7 +42,7 @@ export function App() {
   const deps = useMemo<AuthDeps>(
     () => ({
       clientId: SPOTIFY_CLIENT_ID,
-      redirectUri: spotifyRedirectUri(location.origin, BASE),
+      redirectUri: spotifyRedirectUri(),
       storage: sessionStorage,
       fetch: (input, init) => fetch(input, init),
       now: Date.now,

@@ -15,23 +15,18 @@ Spotify·YouTube와 관계가 없고, 비영리 무료입니다.
 - 이 기기(IndexedDB)에는 Spotify 플레이리스트·곡 id, YouTube 영상·플레이리스트·채널 id, 곡별 상태, 시각만 저장합니다. 제목·가수·앨범·이메일·토큰은 저장하지 않습니다. 작업이 끝나거나 「이 기기의 데이터 모두 삭제」를 누르면 지웁니다(곡 id→판정 결과만 30일, 음원 못 찾음은 7일 보관. 판정 규칙이 바뀌면 `RULES_VERSION`을 올려 옛 결과를 쓰지 않고, 옛 규칙으로 끝난 "음원 못 찾음"·"확인 필요" 곡은 이어서 할 때 다시 찾습니다). 곡 상태 `retry`(더 찾을 방법이 남음)와 곡 기록의 `tried`(이미 쓴 검색 방법의 이름)·`confirmed`(사람이 직접 골랐는지), 작업의 `rules`(규칙 버전)는 이름·값뿐이라 저장소 구조는 그대로(DB 버전 2)입니다. 곡 기록에는 제목·가수가 들어가지 않습니다. ISRC와 별칭은 저장하지 않습니다.
 - YouTube API 서비스를 씁니다: [YouTube 서비스 약관](https://www.youtube.com/t/terms)
 
-## 로컬 실행
+## 공식 주소에서만 작동합니다
 
-```sh
-pnpm install
-cp .env.example .env   # SPOTIFY_CLIENT_ID, GOOGLE_CLIENT_ID를 채운다
-pnpm dev               # http://127.0.0.1:8787
-```
+이 사이트는 `https://louizxt.github.io/pli/` 에서만 작동합니다. 로컬 서버나 다른 주소에 올린 복사본에서는 안내만 나옵니다(로그인·찾기·옮기기가 모두 막힙니다).
 
-- 반드시 `127.0.0.1`로 여세요(`localhost`는 Spotify가 받지 않습니다).
-- 빌드에 들어가는 값은 `SPOTIFY_CLIENT_ID`, `GOOGLE_CLIENT_ID` 두 개뿐입니다. Client Secret은 이 사이트에 필요 없고, 빌드 결과에 들어가면 안 됩니다.
+- 빌드에 들어가는 값은 `SPOTIFY_CLIENT_ID`, `GOOGLE_CLIENT_ID` 두 개뿐입니다(`.env.example` 참고). Client Secret은 이 사이트에 필요 없고, 빌드 결과에 들어가면 안 됩니다.
 - Google Client ID가 비어 있으면 Google 부분은 "준비 중"으로 보이고 나머지는 동작합니다.
 
 ## 검사와 빌드
 
 ```sh
+pnpm install
 pnpm typecheck && pnpm lint && pnpm test && pnpm build && pnpm check:dist
-pnpm preview           # 배포 빌드 미리보기: http://127.0.0.1:8788/pli/
 ```
 
 `pnpm check:dist`는 `dist`에 `.env`의 비밀 값, `.probe/tokens.json`의 토큰, `client_secret` 같은 이름이 있는지 검사합니다(값은 출력하지 않음).
@@ -40,9 +35,8 @@ pnpm preview           # 배포 빌드 미리보기: http://127.0.0.1:8788/pli/
 
 | 서비스 | 항목 | 값 |
 |---|---|---|
-| Spotify 대시보드 | Redirect URI | `http://127.0.0.1:8787/callback/spotify` |
-| Spotify 대시보드 | Redirect URI (배포) | `https://louizxt.github.io/pli/callback/spotify` |
-| Google Cloud OAuth 클라이언트(웹) | 승인된 JavaScript 원본 | `http://127.0.0.1:8787`, `https://louizxt.github.io` |
+| Spotify 대시보드 | Redirect URI | `https://louizxt.github.io/pli/callback/spotify` |
+| Google Cloud OAuth 클라이언트(웹) | 승인된 JavaScript 원본 | `https://louizxt.github.io` |
 
 Google은 토큰 팝업 방식이라 리디렉션 URI가 필요 없습니다. Google OAuth 동의 화면의 앱 상태는 "In production"으로 두세요(Testing이면 7일마다 로그인이 만료됩니다).
 
@@ -55,5 +49,5 @@ Google은 토큰 팝업 방식이라 리디렉션 URI가 필요 없습니다. Go
 
 - `src/web/` 사이트(React). `index.html`, `privacy.html`, `callback/spotify.html`이 입구입니다.
 - `src/transfer/` 옮기기 엔진(React와 분리, fetch·시계·저장소를 주입받음). 곡을 넣는 함수는 `add-audio.ts`의 `addAudio` 하나뿐이고, 넣기 직전에 `videos.list`를 새로 읽어 음원(아트 트랙) 검사를 통과해야만 넣습니다(사람이 직접 고른 공식 업로드만 예외).
-- `src/core/` 음원 판정과 곡 매칭(순수 함수). `scripts/probe/`는 로컬 실측 도구입니다.
+- `src/core/` 음원 판정과 곡 매칭(순수 함수).
 - `scripts/check-dist.ts` 빌드 결과 검사.
