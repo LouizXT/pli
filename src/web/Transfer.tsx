@@ -1,44 +1,22 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { firstQuery } from "../core/names.ts";
 import { PREVIEW_COUNT, loadReviewItems, previewFirstTen, resetNotFound, resolveReview, runQueue, type PreviewResult, type Progress, type ResolveChoice, type ReviewItem, type RunResult } from "../transfer/engine.ts";
-import { buildDiagnostics, sumCounts, sumStats } from "../transfer/diagnostics.ts";
-import { createScreenLock, withTransferLock, type LockManagerLike } from "../transfer/locks.ts";
+import { sumCounts, sumStats } from "../transfer/diagnostics.ts";
+import { createScreenLock, withTransferLock } from "../transfer/locks.ts";
 import type { JobRecord } from "../transfer/store.ts";
-import { SETTLED, emptyCounts, type SourceItem, type StopReason } from "../transfer/types.ts";
+import { SETTLED, emptyCounts, type SourceItem } from "../transfer/types.ts";
 import { parseVideoId } from "../transfer/youtube.ts";
 import type { GoogleSession } from "./google.ts";
 import type { PlaylistView } from "./playlists.ts";
 import { formatReset } from "./quota.ts";
 import type { SpotifyClient } from "./spotify-api.ts";
+import { ExtrasPanel, ImportCheck, ImportGuide, makeRemover } from "./ImportCheck.tsx";
 import { getStore, makeEngineDeps } from "./transfer-env.ts";
-
-const YT_WATCH = "https://www.youtube.com/watch?v=";
-
-const STOP_TEXT: Record<StopReason, (resetText: string) => string> = {
-  finished: () => "",
-  paused: () => "멈췄어요. 「이어서 옮기기」를 누르면 계속해요.",
-  quota: (t) => `오늘 YouTube 하루 한도를 다 썼어요. ${t} 이후에 「이어서 옮기기」를 눌러 주세요.`,
-  "search-limit": (t) => `오늘 찾기 한도를 다 썼어요. 이미 찾은 곡은 넣었어요. 못 찾은 곡의 나머지 검색은 ${t} 이후에 「이어서 옮기기」를 누르면 이어서 해요.`,
-  auth: () => "Google 연결이 풀렸어요. 다시 연결한 뒤 「이어서 옮기기」를 눌러 주세요.",
-  "account-changed": () => "처음 시작할 때와 다른 Google 계정이에요. 원래 계정으로 다시 연결해 주세요.",
-  "no-channel": () => "이 Google 계정에는 YouTube 채널이 없어요. YouTube에서 채널을 먼저 만든 뒤 다시 해 주세요.",
-  "not-owner": () => "내가 만든 플레이리스트가 아니라서 옮기지 않았어요.",
-  network: () => "네트워크나 YouTube 문제로 멈췄어요. 잠시 뒤 「이어서 옮기기」를 눌러 주세요.",
-  "api-disabled": () => "이 사이트의 Google 프로젝트에서 YouTube Data API가 꺼져 있어요. Google Cloud 콘솔에서 「YouTube Data API v3」를 사용 설정한 뒤(몇 분 걸릴 수 있어요) 다시 해 주세요.",
-  permission: () => "YouTube 권한이 부족해요. Google을 다시 연결하고 요청하는 권한을 모두 허용해 주세요.",
-  "spotify-auth": () => "Spotify 로그인이 풀렸어요. 다시 로그인한 뒤 「이어서 옮기기」를 눌러 주세요.",
-  error: () => "예상하지 못한 문제로 멈췄어요. 잠시 뒤 다시 해 주세요.",
-};
-const NEEDS_GOOGLE: ReadonlySet<StopReason> = new Set(["auth", "account-changed", "permission"]);
-/** 오류 코드를 같이 보여 줄 멈춤(곡 정보·토큰이 없는 짧은 코드) */
-const SHOWS_CODE: ReadonlySet<StopReason> = new Set(["network", "error", "api-disabled", "permission", "spotify-auth", "auth"]);
+import { Diagnostics, NEEDS_GOOGLE, SHOWS_CODE, STOP_TEXT, YT_WATCH, artistLine, fmtDur, lockManager } from "./transfer-ui.tsx";
 
 const NOT_FOUND_NOTE = "앱이 찾지 못한 곡이에요. 유튜브 뮤직에는 있을 수 있어요. 뮤직비디오나 다른 영상으로 대신하지 않아요.";
 const NOT_AUDIO_TEXT = "공식 음원 영상이 아니라서 넣지 않았어요. 유튜브 뮤직에서 곡의 「공유」 링크를 복사해 주세요.";
 const MUSIC_SEARCH = "https://music.youtube.com/search?q=";
-
-const fmtDur = (s?: number) => (s === undefined ? "" : `${Math.floor(s / 60)}:${String(Math.round(s % 60)).padStart(2, "0")}`);
-const artistLine = (a: string[]) => a.join(", ");
 
 interface Props {
   client: SpotifyClient;
@@ -63,6 +41,7 @@ export function Transfer({ client, google, googleOn, reconnect, spotifyLogin, vi
   const [results, setResults] = useState<RunResult[]>([]);
   const [reviews, setReviews] = useState<Record<string, ReviewItem[]>>({});
   const [wakeOk, setWakeOk] = useState(true);
+  const [importOpen, setImportOpen] = useState(false);
   const abortRef = useRef<AbortController | undefined>(undefined);
 
   const refreshJobs = useCallback(async () => {
@@ -86,7 +65,7 @@ export function Transfer({ client, google, googleOn, reconnect, spotifyLogin, vi
   const selectedIds = views.filter((v) => selected.has(v.id) && v.selectable).map((v) => v.id);
   const nameOf = (id: string) => views.find((v) => v.id === id)?.name ?? "이전에 하던 플레이리스트";
 
-  const locks = (): LockManagerLike | undefined => (typeof navigator !== "undefined" && "locks" in navigator ? (navigator.locks as unknown as LockManagerLike) : undefined);
+  const locks = lockManager;
 
   const loadReviews = useCallback(
     async (rs: RunResult[], deps: ReturnType<typeof makeEngineDeps>) => {
@@ -104,7 +83,8 @@ export function Transfer({ client, google, googleOn, reconnect, spotifyLogin, vi
     [],
   );
 
-  const run = async (ids: string[]) => {
+  /** adopt: Spotify 플레이리스트 id → 이어 쓸 YouTube 플레이리스트 id(앱에서 가져온 목록) */
+  const run = async (ids: string[], adopt?: Record<string, string>) => {
     if (!google) return;
     const store = await getStore();
     if (!store) return setStoreOk(false);
@@ -122,7 +102,7 @@ export function Transfer({ client, google, googleOn, reconnect, spotifyLogin, vi
       const out = await withTransferLock(locks(), async () => {
         setWakeOk(await screen.acquire());
         try {
-          return await runQueue(deps, ids);
+          return await runQueue(deps, ids, undefined, adopt);
         } finally {
           await screen.release();
         }
@@ -169,7 +149,13 @@ export function Transfer({ client, google, googleOn, reconnect, spotifyLogin, vi
         const counts = { ...x.counts };
         if (prev) counts[prev] -= 1;
         counts[status] += 1;
-        return { ...x, counts, rows: x.rows.map((row) => (row.trackId === trackId ? { ...row, status, ...(videoId ? { videoId } : {}) } : row)) };
+        return {
+          ...x,
+          counts,
+          rows: x.rows.map((row) => (row.trackId === trackId ? { ...row, status, ...(videoId ? { videoId } : {}) } : row)),
+          // 곡에 배정된 영상은 남는 영상이 아니다
+          ...(x.extras && videoId ? { extras: x.extras.filter((e) => e.videoId !== videoId) } : {}),
+        };
       }),
     );
     void refreshJobs();
@@ -208,7 +194,9 @@ export function Transfer({ client, google, googleOn, reconnect, spotifyLogin, vi
     if (!store) return setStoreOk(false);
     const ids = r.rows.filter((x) => x.status === "not_found").map((x) => x.trackId);
     await resetNotFound(store, r.playlistId, ids, Date.now());
-    void run([r.playlistId]);
+    // 끝난 가져온 목록 작업은 기록이 지워져 있다: 대상을 다시 알려 줘야 새 플레이리스트를 만들지 않는다.
+    const ytId = r.job?.adopted ? r.job.ytPlaylistId : undefined;
+    void run([r.playlistId], ytId ? { [r.playlistId]: ytId } : undefined);
   };
 
   const needGoogle = !googleOn;
@@ -246,13 +234,36 @@ export function Transfer({ client, google, googleOn, reconnect, spotifyLogin, vi
           <button className="btn primary" disabled={needGoogle || selectedIds.length === 0 || !storeOk} onClick={() => setMode("confirm")}>
             옮기기
           </button>
+          <button className="btn" disabled={needGoogle || selectedIds.length !== 1 || !storeOk || importOpen} onClick={() => setImportOpen(true)}>
+            가져온 목록 검사하기
+          </button>
         </div>
       )}
+      {!running && mode !== "confirm" && <ImportGuide />}
       {!running && mode !== "confirm" && (
         <p className="muted small">「먼저 {PREVIEW_COUNT}곡만 찾아보기」는 못 찾은 곡을 더 찾아서 곡마다 최대 3번, 검색을 최대 {PREVIEW_COUNT * 3}회까지 써요.</p>
       )}
       {!running && (needGoogle || selectedIds.length === 0) && (
         <p className="muted small">{needGoogle ? "Google을 연결하고 " : ""}플레이리스트를 고르면 시작할 수 있어요. 「먼저 {PREVIEW_COUNT}곡만 찾아보기」는 하나만 골라야 해요.</p>
+      )}
+
+      {importOpen && !running && mode === "idle" && google && selectedIds.length === 1 && (
+        <ImportCheck
+          key={selectedIds[0]}
+          client={client}
+          google={google}
+          playlistId={selectedIds[0] ?? ""}
+          playlistName={nameOf(selectedIds[0] ?? "")}
+          jobs={jobs}
+          reconnect={reconnect}
+          spotifyLogin={spotifyLogin}
+          onStart={(id, ytPlaylistId) => {
+            // 검사한 그 목록으로만 실행한다(그 사이 선택이 바뀌어도 ImportCheck가 받은 id를 쓴다)
+            setImportOpen(false);
+            void run([id], { [id]: ytPlaylistId });
+          }}
+          onClose={() => setImportOpen(false)}
+        />
       )}
 
       {mode === "confirm" && (
@@ -319,7 +330,7 @@ export function Transfer({ client, google, googleOn, reconnect, spotifyLogin, vi
       )}
 
       {results.length > 0 && !running && (
-        <Summary results={results} total={total} reviews={reviews} resolve={resolve} retry={(r) => void retryNotFound(r)} canRetry={googleOn} />
+        <Summary results={results} total={total} reviews={reviews} resolve={resolve} retry={(r) => void retryNotFound(r)} canRetry={googleOn} client={client} google={google} reconnect={reconnect} />
       )}
     </div>
   );
@@ -414,29 +425,6 @@ function CandidateList({ cands }: { cands: { videoId: string; title?: string; ch
   );
 }
 
-function Diagnostics({ counts, stats }: { counts: ReturnType<typeof emptyCounts>; stats: Parameters<typeof buildDiagnostics>[1] }) {
-  const [state, setState] = useState<"idle" | "ok" | "fail">("idle");
-  const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(buildDiagnostics(counts, stats));
-      setState("ok");
-    } catch {
-      setState("fail");
-    }
-  };
-  return (
-    <div>
-      <button className="btn" onClick={() => void copy()}>
-        진단 정보 복사
-      </button>
-      <span className="muted small" role="status">
-        {state === "ok" && " 복사했어요. 곡 정보는 들어 있지 않아요."}
-        {state === "fail" && " 복사하지 못했어요."}
-      </span>
-    </div>
-  );
-}
-
 function Summary({
   results,
   total,
@@ -444,7 +432,13 @@ function Summary({
   resolve,
   retry,
   canRetry,
+  client,
+  google,
+  reconnect,
 }: {
+  client: SpotifyClient;
+  google: GoogleSession | undefined;
+  reconnect: () => void;
   retry: (r: RunResult) => void;
   canRetry: boolean;
   results: RunResult[];
@@ -456,11 +450,15 @@ function Summary({
   const skipped = total.skipped + results.reduce((n, r) => n + r.skippedLocal, 0);
   const dup = total.duplicate + results.reduce((n, r) => n + r.repeats, 0);
   const stats = sumStats(results.map((r) => r.stats));
+  // 앱에서 가져온 목록에 이어 쓴 결과는 "넣음" 대신 "들어 있는 음원"(이미 들어 있던 것도 센다)
+  const adopted = results.length > 0 && results.every((r) => r.job?.adopted);
   return (
     <section aria-label="결과" className="summary">
       <h3>결과</h3>
       <ul className="stats">
-        <li>넣음 {total.added}곡</li>
+        <li>
+          {adopted ? "들어 있는 음원" : "넣음"} {total.added}곡
+        </li>
         <li>확인 필요 {total.review}곡</li>
         <li>음원 못 찾음 {total.not_found}곡</li>
         <li>건너뜀 {skipped}곡</li>
@@ -472,6 +470,25 @@ function Summary({
       {results.map((r) => (
         <ReviewSection key={r.playlistId} result={r} items={reviews[r.playlistId] ?? []} resolve={resolve} />
       ))}
+
+      {results.map((r) => {
+        const job = r.job;
+        if (!r.extras || r.extras.length === 0 || !job?.adopted || !job.ytPlaylistId) return null;
+        // 곡에 배정된 영상과 확인 필요 후보는 지우지 않는다(곡 기록에서 구한다).
+        const keep = r.rows.flatMap((x) => (["added", "duplicate", "matched", "adding"].includes(x.status) && x.videoId ? [x.videoId] : x.status === "review" ? (x.reviewIds ?? []) : []));
+        return (
+          <section key={`extras-${r.playlistId}`} aria-label={`남는 영상: ${r.name}`}>
+            <h4>남는 영상 · {r.name}</h4>
+            <ExtrasPanel
+              extras={r.extras}
+              keep={keep}
+              remove={makeRemover({ client, google, ytPlaylistId: job.ytPlaylistId, channelId: job.channelId })}
+              missingLeft={r.rows.some((x) => x.status === "not_found" || x.status === "pending" || x.status === "retry")}
+              reconnect={reconnect}
+            />
+          </section>
+        );
+      })}
 
       {results.map((r) => {
         const nf = r.rows.filter((x) => x.status === "not_found");

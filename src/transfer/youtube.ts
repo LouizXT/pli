@@ -83,6 +83,8 @@ async function readReason(res: Response): Promise<{ reason: string; detail: stri
 export interface YtHttp {
   get(path: string, params: Record<string, string>): Promise<unknown>;
   post(path: string, params: Record<string, string>, body: unknown): Promise<unknown>;
+  /** DELETE. 성공(204)이면 본문이 없다. 지우는 함수는 remove-item.ts에만 있다. */
+  del(path: string, params: Record<string, string>): Promise<void>;
 }
 
 export interface HttpDeps {
@@ -92,7 +94,8 @@ export interface HttpDeps {
 }
 
 export function createYtHttp(deps: HttpDeps): YtHttp {
-  const send = async (url: string, init: RequestInit): Promise<unknown> => {
+  /** 공통: 토큰을 붙여 보내고 오류를 분류한다. 성공이면 응답을 돌려준다(본문은 부르는 쪽이 읽는다). */
+  const call = async (url: string, init: RequestInit): Promise<Response> => {
     const headers = new Headers(init.headers);
     headers.set("Authorization", `Bearer ${deps.getToken()}`);
     let res: Response;
@@ -105,6 +108,10 @@ export function createYtHttp(deps: HttpDeps): YtHttp {
       const { reason, detail } = await readReason(res);
       throw new YouTubeError(classify(res.status, reason, detail), res.status, reason || detail);
     }
+    return res;
+  };
+  const send = async (url: string, init: RequestInit): Promise<unknown> => {
+    const res = await call(url, init);
     try {
       return await res.json();
     } catch {
@@ -120,6 +127,8 @@ export function createYtHttp(deps: HttpDeps): YtHttp {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
       }),
+    // 204는 본문이 없으므로 읽지 않는다.
+    del: async (path, params) => void (await call(`${API}/${path}?${new URLSearchParams(params)}`, { method: "DELETE" })),
   };
 }
 
@@ -140,6 +149,15 @@ export const MAX_UPLOAD_PAGES = 10;
 export interface MyPlaylist {
   id: string;
   description: string;
+  title: string;
+  /** 들어 있는 영상 수(읽지 못했으면 없음) */
+  count?: number;
+}
+
+/** 플레이리스트 항목 하나: 항목 id(지울 때 쓴다)와 영상 id */
+export interface PlaylistEntry {
+  itemId: string;
+  videoId: string;
 }
 
 /** 읽기와 플레이리스트 만들기. 곡을 넣는 함수는 여기 없다(add-audio.ts에만 있다). */
@@ -163,9 +181,32 @@ export interface YouTube {
   createPrivatePlaylist(title: string, description: string): Promise<string>;
   /** playlistItems.list 전체의 videoId (순서대로) */
   playlistVideoIds(playlistId: string): Promise<string[]>;
+  /** playlistItems.list 전체의 항목 id와 videoId (순서대로) */
+  playlistEntries(playlistId: string): Promise<PlaylistEntry[]>;
 }
 
 export function createYouTube(http: YtHttp): YouTube {
+  const playlistEntries = async (playlistId: string): Promise<PlaylistEntry[]> => {
+    const out: PlaylistEntry[] = [];
+    let pageToken: string | undefined;
+    for (let guard = 0; guard < 200; guard++) {
+      const body = await http.get("playlistItems", {
+        part: "id,contentDetails",
+        playlistId,
+        maxResults: "50",
+        fields: "nextPageToken,items(id,contentDetails(videoId))",
+        ...(pageToken ? { pageToken } : {}),
+      });
+      for (const it of isObj(body) && Array.isArray(body.items) ? body.items : []) {
+        const videoId = isObj(it) && isObj(it.contentDetails) ? str(it.contentDetails.videoId) : undefined;
+        const itemId = isObj(it) ? str(it.id) : undefined;
+        if (videoId && itemId) out.push({ itemId, videoId });
+      }
+      pageToken = isObj(body) ? str(body.nextPageToken) : undefined;
+      if (!pageToken) break;
+    }
+    return out;
+  };
   return {
     async search(query, channelId) {
       const body = await http.get("search", {
@@ -271,16 +312,23 @@ export function createYouTube(http: YtHttp): YouTube {
       let pageToken: string | undefined;
       for (let guard = 0; guard < 100; guard++) {
         const body = await http.get("playlists", {
-          part: "snippet",
+          part: "snippet,contentDetails",
           mine: "true",
           maxResults: "50",
-          fields: "nextPageToken,items(id,snippet(description))",
+          fields: "nextPageToken,items(id,snippet(title,description),contentDetails(itemCount))",
           ...(pageToken ? { pageToken } : {}),
         });
         for (const it of isObj(body) && Array.isArray(body.items) ? body.items : []) {
           if (!isObj(it)) continue;
           const id = str(it.id);
-          if (id) out.push({ id, description: (isObj(it.snippet) && str(it.snippet.description)) || "" });
+          if (!id) continue;
+          const count = isObj(it.contentDetails) && typeof it.contentDetails.itemCount === "number" ? it.contentDetails.itemCount : undefined;
+          out.push({
+            id,
+            description: (isObj(it.snippet) && str(it.snippet.description)) || "",
+            title: (isObj(it.snippet) && str(it.snippet.title)) || "",
+            ...(count !== undefined ? { count } : {}),
+          });
         }
         pageToken = isObj(body) ? str(body.nextPageToken) : undefined;
         if (!pageToken) break;
@@ -297,25 +345,9 @@ export function createYouTube(http: YtHttp): YouTube {
       if (!id) throw new YouTubeError("server", 200, "no-id");
       return id;
     },
+    playlistEntries,
     async playlistVideoIds(playlistId) {
-      const out: string[] = [];
-      let pageToken: string | undefined;
-      for (let guard = 0; guard < 200; guard++) {
-        const body = await http.get("playlistItems", {
-          part: "contentDetails",
-          playlistId,
-          maxResults: "50",
-          fields: "nextPageToken,items(contentDetails(videoId))",
-          ...(pageToken ? { pageToken } : {}),
-        });
-        for (const it of isObj(body) && Array.isArray(body.items) ? body.items : []) {
-          const id = isObj(it) && isObj(it.contentDetails) ? str(it.contentDetails.videoId) : undefined;
-          if (id) out.push(id);
-        }
-        pageToken = isObj(body) ? str(body.nextPageToken) : undefined;
-        if (!pageToken) break;
-      }
-      return out;
+      return (await playlistEntries(playlistId)).map((e) => e.videoId);
     },
   };
 }

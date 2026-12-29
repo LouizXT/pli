@@ -1,9 +1,9 @@
 import { RULES_VERSION } from "../core/match.ts";
-import { emptyCounts, emptyMethods, METHODS, type Counts, type Stats } from "./types.ts";
+import { IMPORTED_KEYS, emptyCounts, emptyMethods, METHODS, type Counts, type ImportedStats, type Stats } from "./types.ts";
 
 /**
  * 문제를 알릴 때 복사하는 진단 정보. 숫자만 들어간다: 곡 수, 상태별 개수, 검색 횟수, 후보 수,
- * 방법별 시도 수·찾은 수·후보 수·음원 후보 수, 판정 규칙 버전, 곡마다 가장 가까웠던 후보의 이유 코드별 개수, 확인 필요로 끝난 곡의 이유 코드 조합별 곡 수, 음원 후보가 없던 곡 수, 공식 업로드 후보만 남은 곡 수.
+ * 방법별 시도 수·찾은 수·후보 수·음원 후보 수, 판정 규칙 버전, 곡마다 가장 가까웠던 후보의 이유 코드별 개수, 확인 필요로 끝난 곡의 이유 코드 조합별 곡 수, 음원 후보가 없던 곡 수, 공식 업로드 후보만 남은 곡 수, (가져온 목록 검사를 한 경우) 목록의 영상 수와 분류별 수.
  * 제목·가수·채널 이름·id는 넣지 않는다. 코드는 정해진 영문 소문자 이름만 받는다.
  */
 export function buildDiagnostics(counts: Partial<Counts>, stats: Stats): string {
@@ -15,6 +15,7 @@ export function buildDiagnostics(counts: Partial<Counts>, stats: Stats): string 
   const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
   const methods = emptyMethods();
   for (const m of METHODS) methods[m] = { tried: num(stats.methods?.[m]?.tried), found: num(stats.methods?.[m]?.found), candidates: num(stats.methods?.[m]?.candidates), audio: num(stats.methods?.[m]?.audio) };
+  const imported = stats.imported ? (Object.fromEntries(IMPORTED_KEYS.map((k) => [k, num(stats.imported?.[k])])) as unknown as ImportedStats) : undefined;
   return JSON.stringify(
     {
       version: RULES_VERSION,
@@ -30,6 +31,7 @@ export function buildDiagnostics(counts: Partial<Counts>, stats: Stats): string 
       uploadsUnreadable: num(stats.uploadsUnreadable),
       closestCodes: codes,
       reviewCodes,
+      ...(imported ? { imported } : {}),
     },
     null,
     2,
@@ -56,6 +58,11 @@ export function sumStats(list: Stats[]): Stats {
     }
     for (const [k, v] of Object.entries(s.codes)) out.codes[k] = (out.codes[k] ?? 0) + v;
     for (const [k, v] of Object.entries(s.reviewCodes)) out.reviewCodes[k] = (out.reviewCodes[k] ?? 0) + v;
+    if (s.imported) {
+      const sum = out.imported ?? (Object.fromEntries(IMPORTED_KEYS.map((k) => [k, 0])) as unknown as ImportedStats);
+      for (const k of IMPORTED_KEYS) sum[k] += s.imported[k];
+      out.imported = sum;
+    }
   }
   return out;
 }

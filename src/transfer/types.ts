@@ -32,6 +32,7 @@ export type StopReason =
   | "account-changed" // 처음과 다른 Google 계정
   | "no-channel" //      YouTube 채널 없음
   | "not-owner" //       내 플레이리스트가 아님
+  | "target-missing" //  고른 YouTube 플레이리스트가 내 목록에 없음
   | "network" //         재시도 끝에 멈춤
   | "api-disabled" //    이 사이트의 Google 프로젝트에서 YouTube Data API가 꺼져 있음
   | "permission" //      Google 권한(scope)이 모자람
@@ -60,6 +61,20 @@ export interface MethodStat {
 }
 export const emptyMethods = (): Record<Method, MethodStat> => Object.fromEntries(METHODS.map((m) => [m, { tried: 0, found: 0, candidates: 0, audio: 0 }])) as Record<Method, MethodStat>;
 
+/** 가져온 플레이리스트 검사 결과: 목록의 영상 수, 곡 쪽 분류, 남는 영상의 종류별 수 */
+export interface ImportedStats {
+  videos: number;
+  matched: number;
+  review: number;
+  missing: number;
+  duplicate: number;
+  notAudio: number;
+  official: number;
+  otherAudio: number;
+  unavailable: number;
+}
+export const IMPORTED_KEYS: readonly (keyof ImportedStats)[] = ["videos", "matched", "review", "missing", "duplicate", "notAudio", "official", "otherAudio", "unavailable"];
+
 /** 진단 정보에 쓰는 숫자만. 곡·채널 이름이나 id는 들어가지 않는다. */
 export interface Stats {
   tracks: number;
@@ -79,6 +94,8 @@ export interface Stats {
   officialUpload: number;
   /** 순서를 못 지키고 끝에 붙인 곡 수 */
   appended: number;
+  /** 가져온 플레이리스트를 검사한 결과의 숫자들(가져온 목록에 이어 쓴 작업만). 곡·영상 정보는 없다. */
+  imported?: ImportedStats;
   /** 마지막으로 멈춘 오류의 짧은 코드(예: `yt-403-accessNotConfigured`). 영문·숫자·`_-.`뿐 */
   lastError?: string;
 }
