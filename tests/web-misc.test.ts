@@ -146,6 +146,11 @@ describe("토큰 보관 위치", () => {
     const dir = new URL("../src/web/", import.meta.url);
     for (const name of readdirSync(dir).filter((n) => /\.tsx?$/.test(n))) {
       const text = readFileSync(new URL(name, dir), "utf8");
+      // IndexedDB는 옮기기 기록(곡 id·영상 id·상태)에만 쓴다. 토큰은 절대 넣지 않는다.
+      if (name === "transfer-env.ts") {
+        expect(text, name).not.toMatch(/sessionStorage|localStorage/);
+        continue;
+      }
       expect(text, name).not.toMatch(/indexedDB/);
       if (name === "App.tsx" || name === "store.ts") continue; // wipeAll에 localStorage를 넘기는 곳
       expect(text, name).not.toMatch(/localStorage/);

@@ -22,6 +22,8 @@ export interface Evaluation {
   /** matched: 자동 확정 가능 / review: 사람이 확인 / rejected: 탈락 */
   outcome: "matched" | "review" | "rejected";
   reasons: string[];
+  /** `reasons`와 같은 순서의 짧은 코드(진단 정보용) */
+  codes: string[];
 }
 
 export interface Verdict {
@@ -33,6 +35,12 @@ export interface Verdict {
 }
 
 export const DURATION_TOLERANCE_SEC = 5;
+
+/**
+ * 판정 규칙의 버전. isArtTrack·decide의 규칙이나 검색어를 바꾸면 올린다.
+ * 저장된 판정 결과(곡→영상)는 이 값이 같을 때만 쓴다.
+ */
+export const RULES_VERSION = 1;
 
 const VERSION_MARKERS: [string, RegExp][] = [
   ["live", /\blive\b|라이브|ライブ/],
@@ -97,26 +105,26 @@ function evaluate(track: SourceTrack, video: VideoInfo): Evaluation {
     description: video.description,
   };
   const gate = isArtTrack(video);
-  if (!gate.ok) return { ...base, artTrack: false, outcome: "rejected", reasons: gate.reasons };
+  if (!gate.ok) return { ...base, artTrack: false, outcome: "rejected", reasons: gate.reasons, codes: gate.codes };
 
-  const reject = (...reasons: string[]): Evaluation => ({ ...base, artTrack: true, outcome: "rejected", reasons });
+  const reject = (code: string, reason: string): Evaluation => ({ ...base, artTrack: true, outcome: "rejected", reasons: [reason], codes: [code] });
 
   const parsed = parseArtTrackDescription(video.description);
-  if (!parsed) return reject("설명란에서 제목·가수를 읽을 수 없음");
+  if (!parsed) return reject("no_parse", "설명란에서 제목·가수를 읽을 수 없음");
   if (typeof video.durationSec !== "number" || !Number.isFinite(video.durationSec)) {
-    return reject("길이를 읽을 수 없음");
+    return reject("no_duration", "길이를 읽을 수 없음");
   }
 
   const sourceMarkers = versionMarkers(`${track.title} ${track.album ?? ""}`);
   const videoMarkers = versionMarkers(`${parsed.title} ${parsed.album ?? ""} ${video.title ?? ""}`);
   if (sourceMarkers !== videoMarkers) {
-    return reject(`버전 표기가 다름 (원곡: ${sourceMarkers || "없음"}, 영상: ${videoMarkers || "없음"})`);
+    return reject("version_diff", `버전 표기가 다름 (원곡: ${sourceMarkers || "없음"}, 영상: ${videoMarkers || "없음"})`);
   }
 
   const diff = Math.abs(video.durationSec - track.durationMs / 1000);
   const withDiff = { ...base, durationDiffSec: diff };
-  const fail = (...reasons: string[]): Evaluation => ({ ...withDiff, artTrack: true, outcome: "rejected", reasons });
-  if (diff > DURATION_TOLERANCE_SEC) return fail(`길이 차이 ${diff.toFixed(1)}초`);
+  const fail = (code: string, reason: string): Evaluation => ({ ...withDiff, artTrack: true, outcome: "rejected", reasons: [reason], codes: [code] });
+  if (diff > DURATION_TOLERANCE_SEC) return fail("duration_diff", `길이 차이 ${diff.toFixed(1)}초`);
 
   const wantedArtists = track.artists.map(normalizeText).filter((a) => a !== "");
   const videoArtists = [...parsed.artists, (video.channelTitle ?? "").replace(/ - Topic$/, "")]
@@ -127,22 +135,27 @@ function evaluate(track: SourceTrack, video: VideoInfo): Evaluation {
   const albumOk = albumKnown && normalizeText(track.album ?? "") === normalizeText(parsed.album ?? "");
 
   const reviewReasons: string[] = [];
+  const reviewCodes: string[] = [];
+  const review = (code: string, reason: string) => {
+    reviewCodes.push(code);
+    reviewReasons.push(reason);
+  };
   const want = splitTitle(track.title);
   const got = splitTitle(parsed.title);
   if (want.base !== got.base) {
     // 번역된 제목: 가수·앨범이 같고 길이 차가 2초 이하일 때만 사람이 확인
-    if (!(artistOk && albumOk && diff <= 2)) return fail("제목이 다름");
-    reviewReasons.push("제목이 다름(번역 가능성) — 확인 필요");
+    if (!(artistOk && albumOk && diff <= 2)) return fail("title_diff", "제목이 다름");
+    review("title_translated", "제목이 다름(번역 가능성) — 확인 필요");
   } else if (want.qualifiers !== got.qualifiers) {
-    reviewReasons.push(`제목 한정어가 다름 (${want.qualifiers || "없음"} / ${got.qualifiers || "없음"}) — 확인 필요`);
+    review("qualifier_diff", `제목 한정어가 다름 (${want.qualifiers || "없음"} / ${got.qualifiers || "없음"}) — 확인 필요`);
   }
-  if (!artistOk) reviewReasons.push("가수 표기가 다름(한글/영문 등) — 확인 필요");
-  if (!albumKnown) reviewReasons.push("앨범 정보를 읽을 수 없음 — 확인 필요");
-  else if (!albumOk) reviewReasons.push("앨범 이름이 다름 — 확인 필요");
+  if (!artistOk) review("artist_diff", "가수 표기가 다름(한글/영문 등) — 확인 필요");
+  if (!albumKnown) review("album_unknown", "앨범 정보를 읽을 수 없음 — 확인 필요");
+  else if (!albumOk) review("album_diff", "앨범 이름이 다름 — 확인 필요");
 
   return reviewReasons.length === 0
-    ? { ...withDiff, artTrack: true, outcome: "matched", reasons: [] }
-    : { ...withDiff, artTrack: true, outcome: "review", reasons: reviewReasons };
+    ? { ...withDiff, artTrack: true, outcome: "matched", reasons: [], codes: [] }
+    : { ...withDiff, artTrack: true, outcome: "review", reasons: reviewReasons, codes: reviewCodes };
 }
 
 /**

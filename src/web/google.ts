@@ -57,6 +57,8 @@ export interface GoogleSession {
   /** 사용자가 누른 핸들러 안에서 바로 불러야 한다. await 뒤에 부르면 팝업이 막힌다. */
   request(): Promise<GoogleResult>;
   connected(): boolean;
+  /** 유효한 토큰. 연결돼 있지 않거나 만료됐으면 undefined. 저장하지 말고 호출할 때마다 받는다. */
+  accessToken(): string | undefined;
   /** 연결 해제. 성공 여부와 무관하게 메모리의 토큰은 지운다. */
   disconnect(): Promise<boolean>;
 }
@@ -107,6 +109,7 @@ export function createGoogleSession(opts: { clientId: string; gis: GisLike | und
       return done;
     },
     connected: () => !!token && token.expiresAt > now(),
+    accessToken: () => (token && token.expiresAt > now() ? token.value : undefined),
     disconnect() {
       const t = token;
       token = undefined;

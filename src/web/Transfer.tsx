@@ -1,0 +1,570 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { PREVIEW_COUNT, loadReviewItems, previewFirstTen, resetNotFound, resolveReview, runQueue, type PreviewResult, type Progress, type ResolveChoice, type ReviewItem, type RunResult } from "../transfer/engine.ts";
+import { buildDiagnostics, sumCounts, sumStats } from "../transfer/diagnostics.ts";
+import { createScreenLock, withTransferLock, type LockManagerLike } from "../transfer/locks.ts";
+import type { JobRecord } from "../transfer/store.ts";
+import { SETTLED, emptyCounts, type StopReason } from "../transfer/types.ts";
+import { parseVideoId } from "../transfer/youtube.ts";
+import type { GoogleSession } from "./google.ts";
+import type { PlaylistView } from "./playlists.ts";
+import { formatReset } from "./quota.ts";
+import type { SpotifyClient } from "./spotify-api.ts";
+import { getStore, makeEngineDeps } from "./transfer-env.ts";
+
+const YT_WATCH = "https://www.youtube.com/watch?v=";
+
+const STOP_TEXT: Record<StopReason, (resetText: string) => string> = {
+  finished: () => "",
+  paused: () => "멈췄어요. 「이어서 옮기기」를 누르면 계속해요.",
+  quota: (t) => `오늘 YouTube 하루 한도를 다 썼어요. ${t} 이후에 「이어서 옮기기」를 눌러 주세요.`,
+  "search-limit": (t) => `오늘 찾기 한도를 다 썼어요. 이미 찾은 곡은 넣었어요. ${t} 이후에 「이어서 옮기기」를 눌러 주세요.`,
+  auth: () => "Google 연결이 풀렸어요. 다시 연결한 뒤 「이어서 옮기기」를 눌러 주세요.",
+  "account-changed": () => "처음 시작할 때와 다른 Google 계정이에요. 원래 계정으로 다시 연결해 주세요.",
+  "no-channel": () => "이 Google 계정에는 YouTube 채널이 없어요. YouTube에서 채널을 먼저 만든 뒤 다시 해 주세요.",
+  "not-owner": () => "내가 만든 플레이리스트가 아니라서 옮기지 않았어요.",
+  network: () => "네트워크나 YouTube 문제로 멈췄어요. 잠시 뒤 「이어서 옮기기」를 눌러 주세요.",
+  "api-disabled": () => "이 사이트의 Google 프로젝트에서 YouTube Data API가 꺼져 있어요. Google Cloud 콘솔에서 「YouTube Data API v3」를 사용 설정한 뒤(몇 분 걸릴 수 있어요) 다시 해 주세요.",
+  permission: () => "YouTube 권한이 부족해요. Google을 다시 연결하고 요청하는 권한을 모두 허용해 주세요.",
+  "spotify-auth": () => "Spotify 로그인이 풀렸어요. 다시 로그인한 뒤 「이어서 옮기기」를 눌러 주세요.",
+  error: () => "예상하지 못한 문제로 멈췄어요. 잠시 뒤 다시 해 주세요.",
+};
+const NEEDS_GOOGLE: ReadonlySet<StopReason> = new Set(["auth", "account-changed", "permission"]);
+/** 오류 코드를 같이 보여 줄 멈춤(곡 정보·토큰이 없는 짧은 코드) */
+const SHOWS_CODE: ReadonlySet<StopReason> = new Set(["network", "error", "api-disabled", "permission", "spotify-auth", "auth"]);
+
+const fmtDur = (s?: number) => (s === undefined ? "" : `${Math.floor(s / 60)}:${String(Math.round(s % 60)).padStart(2, "0")}`);
+const artistLine = (a: string[]) => a.join(", ");
+
+interface Props {
+  client: SpotifyClient;
+  google: GoogleSession | undefined;
+  googleOn: boolean;
+  /** 사용자가 누른 핸들러 안에서 바로 불러야 하는 Google 연결 */
+  reconnect: () => void;
+  /** Spotify 로그인을 다시 시작한다 */
+  spotifyLogin: () => void;
+  views: PlaylistView[];
+  selected: ReadonlySet<string>;
+  songs: number;
+}
+
+export function Transfer({ client, google, googleOn, reconnect, spotifyLogin, views, selected, songs }: Props) {
+  const [jobs, setJobs] = useState<JobRecord[]>([]);
+  const [storeOk, setStoreOk] = useState(true);
+  const [mode, setMode] = useState<"idle" | "previewing" | "confirm" | "running">("idle");
+  const [message, setMessage] = useState<string>();
+  const [preview, setPreview] = useState<PreviewResult>();
+  const [progress, setProgress] = useState<Progress>();
+  const [results, setResults] = useState<RunResult[]>([]);
+  const [reviews, setReviews] = useState<Record<string, ReviewItem[]>>({});
+  const [wakeOk, setWakeOk] = useState(true);
+  const abortRef = useRef<AbortController | undefined>(undefined);
+
+  const refreshJobs = useCallback(async () => {
+    const store = await getStore();
+    if (!store) return setStoreOk(false);
+    setJobs(await store.listJobs());
+  }, []);
+  useEffect(() => {
+    void refreshJobs();
+  }, [refreshJobs]);
+
+  // 옮기는 동안 새로고침·닫기를 하면 경고한다.
+  useEffect(() => {
+    if (mode !== "running") return;
+    const h = (e: BeforeUnloadEvent) => e.preventDefault();
+    window.addEventListener("beforeunload", h);
+    return () => window.removeEventListener("beforeunload", h);
+  }, [mode]);
+
+  const resetText = () => formatReset(Date.now());
+  const selectedIds = views.filter((v) => selected.has(v.id) && v.selectable).map((v) => v.id);
+  const nameOf = (id: string) => views.find((v) => v.id === id)?.name ?? "이전에 하던 플레이리스트";
+
+  const locks = (): LockManagerLike | undefined => (typeof navigator !== "undefined" && "locks" in navigator ? (navigator.locks as unknown as LockManagerLike) : undefined);
+
+  const loadReviews = useCallback(
+    async (rs: RunResult[], deps: ReturnType<typeof makeEngineDeps>) => {
+      const next: Record<string, ReviewItem[]> = {};
+      for (const r of rs) {
+        if (r.counts.review === 0) continue;
+        try {
+          next[r.playlistId] = await loadReviewItems(deps, r.playlistId, r.tracks);
+        } catch {
+          /* 후보를 못 읽으면 다음에 이어서 할 때 다시 보인다 */
+        }
+      }
+      setReviews(next);
+    },
+    [],
+  );
+
+  const run = async (ids: string[]) => {
+    if (!google) return;
+    const store = await getStore();
+    if (!store) return setStoreOk(false);
+    const ctl = new AbortController();
+    abortRef.current = ctl;
+    setMessage(undefined);
+    setPreview(undefined);
+    setResults([]);
+    setReviews({});
+    setProgress(undefined);
+    setMode("running");
+    const deps = makeEngineDeps({ client, google, store, signal: ctl.signal, onProgress: setProgress });
+    const screen = createScreenLock((navigator as unknown as { wakeLock?: Parameters<typeof createScreenLock>[0] }).wakeLock, document);
+    try {
+      const out = await withTransferLock(locks(), async () => {
+        setWakeOk(await screen.acquire());
+        try {
+          return await runQueue(deps, ids);
+        } finally {
+          await screen.release();
+        }
+      });
+      if (out.status === "busy") {
+        setMessage("다른 탭에서 옮기는 중이에요. 그 탭을 먼저 끝내 주세요.");
+      } else {
+        setResults(out.value);
+        await loadReviews(out.value, deps);
+        if (out.status === "unsupported") setMessage("이 브라우저는 탭 중복 실행을 막지 못해요. 다른 탭에서 동시에 옮기지 마세요.");
+      }
+    } catch {
+      setMessage("예상하지 못한 문제로 멈췄어요. 잠시 뒤 다시 해 주세요.");
+    } finally {
+      setMode("idle");
+      void refreshJobs();
+    }
+  };
+
+  const startPreview = async () => {
+    const id = selectedIds[0];
+    if (!google || !id || selectedIds.length !== 1) return;
+    const store = await getStore();
+    if (!store) return setStoreOk(false);
+    setMode("previewing");
+    setMessage(undefined);
+    setResults([]);
+    try {
+      setPreview(await previewFirstTen(makeEngineDeps({ client, google, store }), id));
+    } catch {
+      setMessage("찾아보지 못했어요. 잠시 뒤 다시 해 주세요.");
+    } finally {
+      setMode("idle");
+    }
+  };
+
+  const resolve = async (playlistId: string, trackId: string, choice: ResolveChoice): Promise<string | undefined> => {
+    if (!google) return "Google을 먼저 연결해 주세요.";
+    const store = await getStore();
+    if (!store) return "저장 공간을 쓸 수 없어요.";
+    const deps = makeEngineDeps({ client, google, store });
+    const out = await withTransferLock(locks(), () => resolveReview(deps, playlistId, trackId, choice));
+    if (out.status === "busy") return "다른 탭에서 옮기는 중이에요.";
+    const r = out.value;
+    if (!r.ok) {
+      if (r.reason === "not-audio") return `음원 영상이 아니라서 넣지 않았어요. (${r.reasons[0] ?? ""})`;
+      if (r.reason === "stop") {
+        const code = SHOWS_CODE.has(r.stop) && r.detail ? ` (오류 코드: ${r.detail})` : "";
+        if (!r.kept) return `${STOP_TEXT[r.stop](resetText())}${code}`;
+        // 고른 영상은 matched로 남아 있다: 목록에서 빼고 이어서 옮기기에서 넣는다.
+        setReviews((cur) => ({ ...cur, [playlistId]: (cur[playlistId] ?? []).filter((x) => x.track.id !== trackId) }));
+        setResults((cur) => cur.map((x) => (x.playlistId !== playlistId ? x : { ...x, counts: { ...x.counts, review: x.counts.review - 1, matched: x.counts.matched + 1 } })));
+        void refreshJobs();
+        return `${STOP_TEXT[r.stop](resetText())}${code} 고른 영상은 기억해 뒀어요. 「이어서 옮기기」를 누르면 넣어요.`;
+      }
+      return "이어서 옮기기를 한 번 눌러 상태를 다시 읽어 주세요.";
+    }
+    setReviews((cur) => ({ ...cur, [playlistId]: (cur[playlistId] ?? []).filter((x) => x.track.id !== trackId) }));
+    setResults((cur) =>
+      cur.map((x) =>
+        x.playlistId !== playlistId
+          ? x
+          : { ...x, counts: { ...x.counts, review: x.counts.review - 1, [r.status]: x.counts[r.status] + 1 }, rows: x.rows.map((row) => (row.trackId === trackId ? { ...row, status: r.status } : row)) },
+      ),
+    );
+    void refreshJobs();
+    return undefined;
+  };
+
+  const retryNotFound = async (r: RunResult) => {
+    const store = await getStore();
+    if (!store) return setStoreOk(false);
+    const ids = r.rows.filter((x) => x.status === "not_found").map((x) => x.trackId);
+    await resetNotFound(store, r.playlistId, ids, Date.now());
+    void run([r.playlistId]);
+  };
+
+  const needGoogle = !googleOn;
+  const last = results[results.length - 1];
+  const stopped = last && last.stop !== "finished" ? last : undefined;
+  const total = sumCounts(results.map((r) => r.counts));
+  const maxSongs = songs;
+  const running = mode === "running";
+
+  return (
+    <div className="transfer" aria-live="polite">
+      {!storeOk && (
+        <p className="error" role="alert">
+          이 브라우저에서는 진행 상태를 저장할 수 없어서 옮길 수 없어요. 이 사이트가 다른 탭에 열려 있으면 닫고 새로고침하거나, 사생활 보호 모드를 끄고 다시 열어 주세요.
+        </p>
+      )}
+
+      {jobs.length > 0 && !running && (
+        <div className="summary resume">
+          <p>
+            <strong>끝내지 못한 옮기기가 있어요.</strong> ({jobs.map((j) => nameOf(j.playlistId)).join(", ")})
+          </p>
+          <button className="btn primary" disabled={needGoogle || !storeOk} onClick={() => void run(jobs.map((j) => j.playlistId))}>
+            이어서 옮기기
+          </button>
+          {needGoogle && <p className="muted small">Google을 먼저 연결해 주세요.</p>}
+        </div>
+      )}
+
+      {!running && mode !== "confirm" && (
+        <div className="actions">
+          <button className="btn" disabled={needGoogle || selectedIds.length !== 1 || mode === "previewing" || !storeOk} onClick={() => void startPreview()}>
+            {mode === "previewing" ? "찾는 중…" : `먼저 ${PREVIEW_COUNT}곡만 찾아보기`}
+          </button>
+          <button className="btn primary" disabled={needGoogle || selectedIds.length === 0 || !storeOk} onClick={() => setMode("confirm")}>
+            옮기기
+          </button>
+        </div>
+      )}
+      {!running && (needGoogle || selectedIds.length === 0) && (
+        <p className="muted small">{needGoogle ? "Google을 연결하고 " : ""}플레이리스트를 고르면 시작할 수 있어요. 「먼저 {PREVIEW_COUNT}곡만 찾아보기」는 하나만 골라야 해요.</p>
+      )}
+
+      {mode === "confirm" && (
+        <div className="summary" role="group" aria-label="옮기기 확인">
+          <p>
+            내 YouTube 계정에 <strong>비공개 플레이리스트 {selectedIds.length}개</strong>를 만들고 최대 <strong>{maxSongs}곡</strong>을 넣어요. 이미 만들어 둔 것이 있으면 거기에 이어서 넣어요.
+          </p>
+          <p className="muted small">음원 영상만 넣고, 없는 곡은 건너뛰어요. 하루 한도 때문에 며칠에 나눠 옮길 수 있어요. 옮기는 동안 이 화면을 켜 두세요.</p>
+          <div className="actions">
+            <button
+              className="btn primary"
+              onClick={() => {
+                setMode("idle");
+                void run(selectedIds);
+              }}
+            >
+              확인하고 시작
+            </button>
+            <button className="btn" onClick={() => setMode("idle")}>
+              취소
+            </button>
+          </div>
+        </div>
+      )}
+
+      {message && (
+        <p className="notice" role="status">
+          {message}
+        </p>
+      )}
+
+      {mode === "previewing" && <p aria-busy="true">찾는 중이에요. YouTube에는 아무것도 쓰지 않아요.</p>}
+      {preview && <PreviewView result={preview} resetText={resetText()} onSpotifyLogin={spotifyLogin} />}
+
+      {running && (
+        <div className="summary" aria-busy="true">
+          <p>
+            <strong>{progress?.name ?? "시작하는 중…"}</strong>
+          </p>
+          {progress && <ProgressBar progress={progress} />}
+          {!wakeOk && <p className="muted small">화면이 꺼지지 않게 하지 못했어요. 화면을 켜 두세요.</p>}
+          <p className="muted small">새로고침하거나 닫으면 멈춰요. 다시 열면 이어서 할 수 있어요.</p>
+          <button className="btn" onClick={() => abortRef.current?.abort()}>
+            멈추기
+          </button>
+        </div>
+      )}
+
+      {stopped && (
+        <div className="summary">
+          <p role="alert">{STOP_TEXT[stopped.stop](resetText())}</p>
+          {SHOWS_CODE.has(stopped.stop) && stopped.stats.lastError && <p className="muted small">오류 코드: {stopped.stats.lastError}</p>}
+          {NEEDS_GOOGLE.has(stopped.stop) && (
+            <button className="btn primary" onClick={reconnect}>
+              Google 다시 연결
+            </button>
+          )}
+          {stopped.stop === "spotify-auth" && (
+            <button className="btn primary" onClick={spotifyLogin}>
+              Spotify로 다시 로그인
+            </button>
+          )}
+        </div>
+      )}
+
+      {results.length > 0 && !running && (
+        <Summary results={results} total={total} reviews={reviews} resolve={resolve} retry={(r) => void retryNotFound(r)} canRetry={googleOn} />
+      )}
+    </div>
+  );
+}
+
+function ProgressBar({ progress }: { progress: Progress }) {
+  const c = progress.counts;
+  const done = (Object.keys(c) as (keyof typeof c)[]).filter((k) => SETTLED.has(k)).reduce((n, k) => n + c[k], 0);
+  return (
+    <>
+      <progress max={progress.total} value={done} aria-label="진행" />
+      <p className="small">
+        {done} / {progress.total}곡 · 넣음 {c.added} · 확인 필요 {c.review} · 음원 없음 {c.not_found} · 검색 {progress.searches}회
+      </p>
+    </>
+  );
+}
+
+function PreviewView({ result, resetText, onSpotifyLogin }: { result: PreviewResult; resetText: string; onSpotifyLogin: () => void }) {
+  return (
+    <section aria-label="찾아본 결과" className="summary">
+      <h3>찾아본 결과 (아무것도 넣지 않았어요)</h3>
+      <ul className="list">
+        {result.items.map((it) => (
+          <li key={it.track.id} className="plain">
+            <span className="name">
+              {it.track.title} <span className="muted small">{artistLine(it.track.artists)}</span>
+            </span>
+            {it.status === "matched" && it.videoId && (
+              <span className="small">
+                음원을 찾았어요{it.fromCache ? " (저장된 결과)" : ""}.{" "}
+                <a href={`${YT_WATCH}${it.videoId}`} target="_blank" rel="noreferrer noopener">
+                  YouTube에서 열기
+                </a>
+              </span>
+            )}
+            {it.status === "review" && (
+              <span className="small">
+                확인이 필요해요.
+                <CandidateList cands={it.candidates} />
+              </span>
+            )}
+            {it.status === "not_found" && (
+              <span className="small">
+                음원이 없어요. 다른 영상으로 대신하지 않아요.
+                {it.rejectedReasons.length > 0 && <span className="muted"> ({it.rejectedReasons.join(" / ")})</span>}
+              </span>
+            )}
+            {it.status === "blocked" && <span className="small">오늘 찾기 한도를 다 썼어요.</span>}
+          </li>
+        ))}
+      </ul>
+      {result.stop && <p role="alert">{STOP_TEXT[result.stop](resetText)}</p>}
+      {result.stop && SHOWS_CODE.has(result.stop) && result.stats.lastError && <p className="muted small">오류 코드: {result.stats.lastError}</p>}
+      {result.stop === "spotify-auth" && (
+        <button className="btn primary" onClick={onSpotifyLogin}>
+          Spotify로 다시 로그인
+        </button>
+      )}
+      <Diagnostics counts={countPreview(result)} stats={result.stats} />
+    </section>
+  );
+}
+
+function countPreview(r: PreviewResult) {
+  const c = emptyCounts();
+  for (const i of r.items) {
+    if (i.status === "matched") c.matched++;
+    else if (i.status === "review") c.review++;
+    else if (i.status === "not_found") c.not_found++;
+    else c.pending++;
+  }
+  return c;
+}
+
+function CandidateList({ cands }: { cands: { videoId: string; title?: string; channelTitle?: string; durationSec?: number; reasons: string[] }[] }) {
+  return (
+    <ul className="cands">
+      {cands.map((c) => (
+        <li key={c.videoId}>
+          <a href={`${YT_WATCH}${c.videoId}`} target="_blank" rel="noreferrer noopener">
+            {c.title ?? "영상"}
+          </a>{" "}
+          <span className="muted">
+            {c.channelTitle ?? ""} {fmtDur(c.durationSec)} — {c.reasons.join(", ")}
+          </span>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function Diagnostics({ counts, stats }: { counts: ReturnType<typeof emptyCounts>; stats: Parameters<typeof buildDiagnostics>[1] }) {
+  const [state, setState] = useState<"idle" | "ok" | "fail">("idle");
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(buildDiagnostics(counts, stats));
+      setState("ok");
+    } catch {
+      setState("fail");
+    }
+  };
+  return (
+    <div>
+      <button className="btn" onClick={() => void copy()}>
+        진단 정보 복사
+      </button>
+      <span className="muted small" role="status">
+        {state === "ok" && " 복사했어요. 곡 정보는 들어 있지 않아요."}
+        {state === "fail" && " 복사하지 못했어요."}
+      </span>
+    </div>
+  );
+}
+
+function Summary({
+  results,
+  total,
+  reviews,
+  resolve,
+  retry,
+  canRetry,
+}: {
+  retry: (r: RunResult) => void;
+  canRetry: boolean;
+  results: RunResult[];
+  total: ReturnType<typeof emptyCounts>;
+  reviews: Record<string, ReviewItem[]>;
+  resolve: (playlistId: string, trackId: string, choice: ResolveChoice) => Promise<string | undefined>;
+}) {
+  const [showAll, setShowAll] = useState(false);
+  const skipped = total.skipped + results.reduce((n, r) => n + r.skippedLocal, 0);
+  const dup = total.duplicate + results.reduce((n, r) => n + r.repeats, 0);
+  const stats = sumStats(results.map((r) => r.stats));
+  return (
+    <section aria-label="결과" className="summary">
+      <h3>결과</h3>
+      <ul className="stats">
+        <li>넣음 {total.added}곡</li>
+        <li>확인 필요 {total.review}곡</li>
+        <li>음원 없음 {total.not_found}곡</li>
+        <li>건너뜀 {skipped}곡</li>
+        {dup > 0 && <li>중복 {dup}곡</li>}
+        {total.pending + total.matched + total.adding > 0 && <li>아직 못 한 곡 {total.pending + total.matched + total.adding}곡</li>}
+      </ul>
+      <p className="muted small">「음원 없음」인 곡은 뮤직비디오나 다른 영상으로 대신하지 않아요. YouTube 서비스 약관: <a href="https://www.youtube.com/t/terms" target="_blank" rel="noreferrer noopener">https://www.youtube.com/t/terms</a></p>
+
+      {results.map((r) => (
+        <ReviewSection key={r.playlistId} result={r} items={reviews[r.playlistId] ?? []} resolve={resolve} />
+      ))}
+
+      {results.map((r) => {
+        const nf = r.rows.filter((x) => x.status === "not_found");
+        if (nf.length === 0) return null;
+        return (
+          <details key={r.playlistId}>
+            <summary className="sum">음원 없음 · {r.name} ({nf.length}곡)</summary>
+            <p className="muted small">찾기 한도(하루 100회)를 써서 다시 찾아요. 결과는 7일 동안 저장돼 있어서, 바로 다시 해도 같은 결과일 수 있어요.</p>
+            <button className="btn" disabled={!canRetry} onClick={() => retry(r)}>
+              음원 없음 곡 다시 찾기
+            </button>
+            <ul className="list">
+              {nf.map((x) => {
+                const t = r.tracks.find((y) => y.id === x.trackId);
+                return (
+                  <li key={x.trackId} className="plain">
+                    {t ? `${t.title} — ${artistLine(t.artists)}` : "곡"}
+                  </li>
+                );
+              })}
+            </ul>
+          </details>
+        );
+      })}
+
+      <details onToggle={(e) => setShowAll((e.currentTarget as HTMLDetailsElement).open)}>
+        <summary className="sum">전체 목록</summary>
+        {showAll &&
+          results.map((r) => (
+            <div key={r.playlistId}>
+              <h4>{r.name}</h4>
+              <ul className="list full">
+                {r.tracks.map((t) => (
+                  <li key={t.id} className="plain small">
+                    {STATUS_TEXT[r.rows.find((x) => x.trackId === t.id)?.status ?? "pending"]} · {t.title} — {artistLine(t.artists)}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ))}
+      </details>
+      <Diagnostics counts={total} stats={stats} />
+    </section>
+  );
+}
+
+const STATUS_TEXT = { pending: "대기", matched: "찾음", adding: "넣는 중", added: "넣음", review: "확인 필요", not_found: "음원 없음", skipped: "건너뜀", duplicate: "중복" } as const;
+
+function ReviewSection({ result, items, resolve }: { result: RunResult; items: ReviewItem[]; resolve: (p: string, t: string, c: ResolveChoice) => Promise<string | undefined> }) {
+  if (items.length === 0) return null;
+  return (
+    <section aria-label={`확인 필요: ${result.name}`}>
+      <h4>확인 필요 · {result.name} ({items.length}곡)</h4>
+      <ul className="list">
+        {items.map((it) => (
+          <ReviewRow key={it.track.id} item={it} onResolve={(c) => resolve(result.playlistId, it.track.id, c)} />
+        ))}
+      </ul>
+    </section>
+  );
+}
+
+function ReviewRow({ item, onResolve }: { item: ReviewItem; onResolve: (c: ResolveChoice) => Promise<string | undefined> }) {
+  const [link, setLink] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string>();
+  const act = async (c: ResolveChoice) => {
+    setBusy(true);
+    setErr(await onResolve(c));
+    setBusy(false);
+  };
+  const paste = () => {
+    const id = parseVideoId(link);
+    if (!id) return setErr("YouTube 링크가 아니에요.");
+    void act({ kind: "video", videoId: id });
+  };
+  return (
+    <li className="plain review">
+      <span className="name">
+        {item.track.title} <span className="muted small">{artistLine(item.track.artists)} · {fmtDur(item.track.durationMs / 1000)}</span>
+      </span>
+      {item.candidates.length === 0 && <span className="muted small">고를 수 있는 음원 후보가 없어요.</span>}
+      {item.candidates.map((c) => (
+        <div key={c.videoId} className="cand">
+          <span className="grow small">
+            <a href={`${YT_WATCH}${c.videoId}`} target="_blank" rel="noreferrer noopener">
+              {c.title ?? "영상"}
+            </a>
+            <span className="muted"> {c.channelTitle ?? ""} {fmtDur(c.durationSec)} — {c.reasons.join(", ") || "다른 점 없음"}</span>
+          </span>
+          <button className="btn" disabled={busy} onClick={() => void act({ kind: "video", videoId: c.videoId })}>
+            이 영상 넣기
+          </button>
+        </div>
+      ))}
+      <div className="cand">
+        <label className="grow small">
+          <span className="muted">YouTube 링크 붙여넣기 (음원 영상만 받아요)</span>
+          <input className="input" type="url" inputMode="url" value={link} onChange={(e) => setLink(e.target.value)} placeholder="https://www.youtube.com/watch?v=…" />
+        </label>
+        <button className="btn" disabled={busy || link.trim() === ""} onClick={paste}>
+          링크로 넣기
+        </button>
+      </div>
+      <div>
+        <button className="btn" disabled={busy} onClick={() => void act({ kind: "skip" })}>
+          건너뛰기
+        </button>
+      </div>
+      {err && (
+        <p className="error small" role="alert">
+          {err}
+        </p>
+      )}
+    </li>
+  );
+}

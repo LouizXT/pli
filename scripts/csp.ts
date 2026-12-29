@@ -11,8 +11,10 @@ export const CSP_DIRECTIVES: Record<string, string[]> = {
     // Spotify 토큰 교환·갱신, Web API
     "https://accounts.spotify.com",
     "https://api.spotify.com",
-    // Google 토큰 철회(revoke). 공식 철회 엔드포인트. 2단계에서 YouTube API(www.googleapis.com)를 쓸 때 추가한다.
+    // Google 토큰 철회(revoke). 공식 철회 엔드포인트.
     "https://oauth2.googleapis.com",
+    // YouTube Data API v3
+    "https://www.googleapis.com",
   ],
   "img-src": ["'self'", "data:"],
   "object-src": ["'none'"],

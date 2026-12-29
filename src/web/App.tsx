@@ -7,6 +7,8 @@ import { formatReset } from "./quota.ts";
 import { SpotifyAuthError, createSpotifyClient, fetchAllPlaylists, fetchMe } from "./spotify-api.ts";
 import { SpotifyRetryError, beginSpotifyLogin, type AuthDeps } from "./spotify-auth.ts";
 import { clearTokens, loadTokens, wipeAll } from "./store.ts";
+import { Transfer } from "./Transfer.tsx";
+import { clearTransferData } from "./transfer-env.ts";
 
 const BASE = import.meta.env.BASE_URL;
 
@@ -25,6 +27,16 @@ type Load =
   | { kind: "loading" }
   | { kind: "error"; message: string }
   | { kind: "ready"; views: PlaylistView[]; myName?: string };
+
+/** 줄 오른쪽 끝의 짧은 링크. 눈에는 "열기", 읽어 주는 이름에는 플레이리스트 이름을 넣는다. */
+function OpenLink({ view }: { view: PlaylistView }) {
+  if (!view.url) return null;
+  return (
+    <a className="open" href={view.url} target="_blank" rel="noreferrer noopener" aria-label={`${view.name} — Spotify에서 열기`}>
+      열기
+    </a>
+  );
+}
 
 export function App() {
   const deps = useMemo<AuthDeps>(
@@ -141,6 +153,7 @@ export function App() {
   const wipe = async () => {
     await googleDisconnect();
     wipeAll(sessionStorage, localStorage);
+    await clearTransferData().catch(() => undefined);
     setLoggedIn(false);
     setLoad({ kind: "idle" });
     setSelected(new Set());
@@ -160,6 +173,7 @@ export function App() {
   const { songs, unknown } = totalSongs(views, selected);
   const days = estimateDays(songs);
   const mine = views.filter((v) => v.selectable);
+  const others = views.filter((v) => !v.selectable);
 
   return (
     <main className="page">
@@ -241,31 +255,43 @@ export function App() {
           <>
             {mine.length === 0 && <p className="muted">옮길 수 있는 목록이 없어요.</p>}
             <ul className="list">
-              {views.map((v) => (
-                <li key={v.id} className={v.selectable ? "" : "disabled"}>
+              {mine.map((v) => (
+                <li key={v.id} className="item">
                   <label className="row">
-                    <input
-                      type="checkbox"
-                      checked={selected.has(v.id)}
-                      disabled={!v.selectable}
-                      onChange={() => toggle(v.id)}
-                    />
+                    <input type="checkbox" checked={selected.has(v.id)} onChange={() => toggle(v.id)} />
                     <span className="grow">
                       <span className="name">{v.name}</span>
-                      <span className="muted small">
-                        {v.total === undefined ? "곡 수 모름" : `${v.total}곡`}
-                        {v.reason ? ` · ${v.reason}` : ""}
-                      </span>
+                      <span className="muted small">{v.total === undefined ? "곡 수 모름" : `${v.total}곡`}</span>
                     </span>
                   </label>
-                  {v.url && (
-                    <a className="small link" href={v.url} target="_blank" rel="noreferrer noopener">
-                      Spotify에서 열기
-                    </a>
-                  )}
+                  <OpenLink view={v} />
                 </li>
               ))}
             </ul>
+            {others.length > 0 && (
+              <details className="group">
+                <summary className="sum">옮길 수 없는 플레이리스트 ({others.length}개)</summary>
+                <p className="muted small">
+                  Spotify 개발자 약관 때문에 내가 만든 플레이리스트만 옮길 수 있어요. Spotify 앱에서 그 곡들을 내 새 플레이리스트에 담으면 이 목록에 나타나요.
+                </p>
+                <ul className="list">
+                  {others.map((v) => (
+                    <li key={v.id} className="item disabled">
+                      <span className="row grow">
+                        <span className="grow">
+                          <span className="name">{v.name}</span>
+                          <span className="muted small">
+                            {v.total === undefined ? "곡 수 모름" : `${v.total}곡`}
+                            {v.reason ? ` · ${v.reason}` : ""}
+                          </span>
+                        </span>
+                      </span>
+                      <OpenLink view={v} />
+                    </li>
+                  ))}
+                </ul>
+              </details>
+            )}
             <div className="summary" aria-live="polite">
               <p>
                 선택 {selected.size}개 · {songs}곡{unknown > 0 ? ` (곡 수를 모르는 ${unknown}개 제외)` : ""}
@@ -276,13 +302,10 @@ export function App() {
                 {formatReset(Date.now())}에 다시 돼요.
               </p>
             </div>
-            <button className="btn primary" disabled aria-describedby="soon">
-              옮기기
-            </button>
-            <p id="soon" className="muted small">
-              곧 열려요.
-            </p>
           </>
+        )}
+        {loggedIn && (
+          <Transfer client={client} google={google} googleOn={googleOn} reconnect={googleConnect} spotifyLogin={() => void spotifyLogin()} views={views} selected={selected} songs={songs} />
         )}
       </section>
 
