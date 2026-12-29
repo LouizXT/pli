@@ -107,7 +107,7 @@ describe("판정 저장(찾음·확인 필요·음원 없음)", () => {
     expect(yt.searchCount()).toBe(5);
     await resetNotFound(store, "pl", [t3.id], deps.now());
     const again = await runTransfer(deps, { playlistId: "pl", confirmed: true });
-    // 3번 곡만 다시 검색: 채널을 모르니 첫 검색 → 가수 채널 찾기 → topic 없는 예전 검색어
+    // 3번 곡만 다시 검색: 채널을 모르니 첫 검색 → topic 없는 예전 검색어 → 가수 채널 찾기(맨 뒤)
     expect(yt.searchCount()).toBe(8);
     expect(yt.channelQueries).toEqual(["Aster Vale topic"]);
     expect(again.counts.not_found).toBe(1);

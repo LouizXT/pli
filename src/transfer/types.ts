@@ -67,6 +67,8 @@ export interface Stats {
   candidates: number;
   /** 곡마다 가장 가까웠던 후보의 탈락·확인 이유 코드 하나씩 센 개수(못 찾았거나 확인 필요인 곡만). 넣기 직전 거부는 `add_` 접두사 */
   codes: Record<string, number>;
+  /** 확인 필요로 끝난 곡마다 가장 가까웠던 후보의 이유 코드 조합(정렬해 `+`로 이음)별 곡 수 */
+  reviewCodes: Record<string, number>;
   /** 방법별 시도 수와 찾은 수 */
   methods: Record<Method, MethodStat>;
   /** 음원(1차 문 통과) 후보가 하나도 없던 곡 수 */
@@ -80,4 +82,4 @@ export interface Stats {
   /** 마지막으로 멈춘 오류의 짧은 코드(예: `yt-403-accessNotConfigured`). 영문·숫자·`_-.`뿐 */
   lastError?: string;
 }
-export const emptyStats = (): Stats => ({ tracks: 0, searches: 0, candidates: 0, codes: {}, methods: emptyMethods(), noAudio: 0, officialUpload: 0, uploadsUnreadable: 0, appended: 0 });
+export const emptyStats = (): Stats => ({ tracks: 0, searches: 0, candidates: 0, codes: {}, reviewCodes: {}, methods: emptyMethods(), noAudio: 0, officialUpload: 0, uploadsUnreadable: 0, appended: 0 });

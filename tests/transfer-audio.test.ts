@@ -92,12 +92,13 @@ describe("공식 업로드: 자동으로 넣지 않고, 사람이 고르면 넣�
 });
 
 describe("검색 순서와 횟수", () => {
-  it("곡마다 최대 3번: 첫 검색(topic) → 채널 찾기 → 다른 언어 이름 + topic. 첫 검색어에 topic이 붙는다", async () => {
+  it("곡마다 최대 3번: 첫 검색(topic) → 다른 언어 이름 + topic → ISRC. 첫 검색어에 topic이 붙는다", async () => {
     const t = koSong(1);
     const yt = fakeYouTube([], {});
     const { deps } = makeDeps(yt, fakeSpotify([t]));
     const r = await runTransfer(deps, { playlistId: "pl", confirmed: true });
-    expect(yt.searchQueries).toEqual([koQuery(1), "아스터 베일 topic", "Moonlit Harbor 1 Aster Vale topic"]);
+    expect(yt.searchQueries).toEqual([koQuery(1), "Moonlit Harbor 1 Aster Vale topic", "KRABC2400001"]);
+    expect(yt.channelQueries).toEqual([]); // 채널 찾기는 맨 뒤라 3번 안에서는 쓰지 않는다
     expect(r.stats.searches).toBe(3);
     expect(r.counts.not_found).toBe(1);
   });
@@ -120,6 +121,7 @@ describe("가수의 Topic 채널 찾기", () => {
 
   it("가수마다 한 번만 찾고, 찾은 뒤 같은 가수의 다른 곡은 검색 없이 업로드 목록에서 찾는다. 이름이 다른 채널·Topic이 아닌 채널은 버린다", async () => {
     const [a, b] = [song(1), song(2)];
+    // 별칭·ISRC가 없는 곡: 첫 검색(topic) → topic 없는 검색(search) → 채널 찾기(artist_channel, 맨 뒤)
     const yt = fakeYouTube([...impostors(a), ...impostors(b), artFor(a), artFor(b)], { [topic(a)]: impostors(a).map((v) => v.id), [topic(b)]: impostors(b).map((v) => v.id) }, {
       uploads: { [CH]: { items: upItems(a, b) }, UCwrong: { items: upItems(a, b) }, UCother: { items: upItems(a, b) } },
       channelSearch: {
@@ -134,7 +136,7 @@ describe("가수의 Topic 채널 찾기", () => {
     const r = await runTransfer(deps, { playlistId: "pl", confirmed: true });
     expect(r.counts.added).toBe(2);
     expect(yt.channelQueries).toEqual(["Aster Vale topic"]);
-    expect(yt.searchCount()).toBe(3); // 첫 검색 2 + 채널 찾기 1(b는 검색 없이 업로드 목록에서)
+    expect(yt.searchCount()).toBe(5); // 첫 검색 2 + topic 없는 검색 2 + 채널 찾기 1(b는 검색 없이 업로드 목록에서)
     const read = yt.calls.filter((c) => c.path === "channels" && c.params.get("id")).map((c) => c.params.get("id"));
     expect(read).toEqual([CH]); // 이름이 다른 채널은 읽지 않았다
     // 채널 찾기: 나온 채널 3개 중 기억한 가수 Topic 채널 1개, 찾은 횟수 1(곡을 찾은 수는 channel.found)
@@ -259,7 +261,7 @@ describe("끝난 작업의 못 찾은 곡에 링크로 넣기", () => {
 describe("한도로 멈춘 뒤 이어서 할 때", () => {
   it("이미 쓴 방법은 되풀이하지 않는다", async () => {
     const ts = [koSong(1), koSong(2)];
-    const yt = fakeYouTube([], {}, { searchQuota: 3 }); // 첫 검색 2 + 1번 곡 채널 찾기 1
+    const yt = fakeYouTube([], {}, { searchQuota: 3 }); // 첫 검색 2 + 1번 곡 다른 언어 이름 1
     const { deps, store } = makeDeps(yt, fakeSpotify(ts));
     const r = await runTransfer(deps, { playlistId: "pl", confirmed: true });
     expect(r.stop).toBe("search-limit");
@@ -268,7 +270,7 @@ describe("한도로 멈춘 뒤 이어서 할 때", () => {
     await runTransfer(again.deps, { playlistId: "pl", confirmed: true });
     const q = yt2.searchQueries;
     expect(q).not.toContain(koQuery(1));
-    expect(q.filter((x) => x === "Moonlit Harbor 1 Aster Vale topic")).toHaveLength(1);
+    expect(q.filter((x) => x === "Moonlit Harbor 1 Aster Vale topic")).toHaveLength(0); // 1번 곡은 이미 썼다
     expect(q.filter((x) => x === "Moonlit Harbor 2 Aster Vale topic")).toHaveLength(1);
   });
 });

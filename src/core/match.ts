@@ -36,6 +36,8 @@ export interface Evaluation {
   official?: true;
   /** 앨범 이름이 같은가(앨범을 못 읽었거나 다르면 false) */
   albumOk?: boolean;
+  /** 가수 이름이 같은가(`artistVariants`로 만든 이름 중 하나라도 같으면 true. 같은 앨범 규칙으로 확정한 경우에도 이름은 다르므로 false) */
+  artistOk?: boolean;
   /** 얼마나 가까운 후보인가(클수록 가깝다). 곡마다 가장 가까운 후보의 이유를 세는 데 쓴다. */
   rank: number;
   /** matched: 자동 확정 가능 / review: 사람이 확인 / rejected: 탈락 */
@@ -66,6 +68,8 @@ export const ALBUM_ONLY_TOLERANCE_SEC = 2;
 /**
  * 판정 규칙의 버전. isArtTrack·decide의 규칙이나 검색어를 바꾸면 올린다.
  * 저장된 판정 결과(곡→영상)는 이 값이 같을 때만 쓴다.
+ * 예외: 규칙이 넓어지기만 했고(확인 필요가 확정이 될 수만 있다) 저장된 확인 필요는 읽을 때 decide를 다시 돌리므로(findFirst),
+ * 5단계의 가수 이름 비교·같은 앨범 규칙은 버전을 올리지 않았다. 같은 곡을 다시 검색하지 않아 하루 한도를 아낀다.
  */
 export const RULES_VERSION = 3;
 
@@ -121,6 +125,65 @@ export function splitTitle(raw: string): { base: string; qualifiers: string } {
   rest = rest.replace(/\s(feat|ft|featuring)\.?\s.*$/i, " ");
   return { base: norm(rest), qualifiers: quals.filter((q) => q !== "").sort().join("|") };
 }
+
+/** 앨범이 같아도 같은 곡이라는 근거가 못 되는 흔한 앨범 이름(정규화한 것) */
+const COMMON_ALBUMS = new Set(["greatest hits", "best", "the best", "best of", "single", "singles", "ep", "album", "베스트", "ベスト", "ost", "original soundtrack"].map((a) => norm(a)));
+
+const MIN_PIECE = 2;
+const MIN_PIECE_ASCII = 3;
+
+/**
+ * 이름 하나에서 비교용 이름들을 만든다(정규화한 것). 정규화한 전체 이름은 항상 들어간다.
+ * 더해서: 괄호 밖·괄호 안(반각·전각·【】·[]), `CV:`·`CV.`·`CV ` 뒤의 이름, feat./ft./featuring 앞뒤,
+ * `,`·`、`·`・`·`/`로 이은 이름 각각, 앞의 `The `를 뗀 이름. ` & `·` x `·` and `로는 나누지 않는다(한 팀 이름일 수 있다).
+ * 조각은 2글자 이상, 영문·숫자뿐이면 3글자 이상일 때만 쓴다(전체 이름은 제한 없음).
+ */
+export function artistVariants(name: string): string[] {
+  const out = new Set<string>();
+  const add = (raw: string, full: boolean) => {
+    const text = raw.trim();
+    for (const t of [text, text.replace(/^the\s+/i, "")]) {
+      const n = norm(t);
+      if (n === "") continue;
+      if (!full || t !== text) {
+        if (n.length < MIN_PIECE) continue;
+        if (/^[a-z0-9]+$/.test(n) && n.length < MIN_PIECE_ASCII) continue;
+      }
+      out.add(n);
+    }
+  };
+  const text = name.normalize("NFKC");
+  add(text, true);
+  const segments: string[] = [];
+  const outside = text.replace(/[([{【]([^)\]}】]*)[)\]}】]/g, (_m, inner: string) => {
+    segments.push(inner);
+    return " ";
+  });
+  segments.unshift(outside);
+  for (const seg of segments) {
+    for (const part of seg.split(/\bcv\s*[:.]\s*|\bcv\s+/i)) {
+      for (const piece of part.split(/\s(?:feat|ft|featuring)\.?\s/i)) {
+        for (const one of piece.split(/\s*[,、・/]\s*/)) add(one, false);
+      }
+    }
+  }
+  return [...out];
+}
+
+/** 이름에 쓰인 글자 종류(한글 / 가나 / 한자 / 라틴). 숫자·기호는 종류로 세지 않는다. */
+function scriptsOf(names: string[]): Set<string> {
+  const out = new Set<string>();
+  for (const n of names) {
+    const t = n.normalize("NFKC");
+    if (/[\u1100-\u11ff\u3130-\u318f\uac00-\ud7af]/.test(t)) out.add("hangul");
+    if (/[\u3040-\u30ff]/.test(t)) out.add("kana");
+    if (/[\u3400-\u4dbf\u4e00-\u9fff]/.test(t)) out.add("han");
+    if (/\p{Script=Latin}/u.test(t)) out.add("latin");
+  }
+  return out;
+}
+
+const variantsOf = (names: string[]): Set<string> => new Set(names.flatMap(artistVariants));
 
 /** 공식 업로드는 길이 차 3초 이하일 때만 후보가 된다 */
 export const OFFICIAL_TOLERANCE_SEC = 3;
@@ -197,11 +260,10 @@ function evaluate(track: SourceTrack, video: VideoInfo): Evaluation {
   const fail = (code: string, reason: string): Evaluation => ({ ...withDiff, artTrack: true, rank: REJECT_RANK[code] ?? 1, outcome: "rejected", reasons: [reason], codes: [code] });
   if (diff > DURATION_TOLERANCE_SEC) return fail("duration_diff", `길이 차이 ${diff.toFixed(1)}초`);
 
-  const wantedArtists = artistsOf(track).map(normalizeText).filter((a) => a !== "");
-  const videoArtists = [...parsed.artists, (video.channelTitle ?? "").replace(/ - Topic$/, "")]
-    .map(normalizeText)
-    .filter((a) => a !== "");
-  const artistOk = wantedArtists.some((a) => videoArtists.includes(a));
+  // 가수: 이름 하나에서 만든 비교용 이름(괄호·CV·feat.·쉼표 등)이 하나라도 같으면 같은 가수(부분 포함으로는 비교하지 않는다)
+  const wantedArtists = variantsOf(artistsOf(track));
+  const videoArtists = variantsOf([...parsed.artists, (video.channelTitle ?? "").replace(/ - Topic$/, "")]);
+  const artistOk = [...videoArtists].some((a) => wantedArtists.has(a));
   const albums = albumsOf(track).map(normalizeText);
   const albumKnown = albums.length > 0 && !!parsed.album;
   const albumOk = albumKnown && albums.includes(normalizeText(parsed.album ?? ""));
@@ -231,7 +293,25 @@ function evaluate(track: SourceTrack, video: VideoInfo): Evaluation {
       review("title_translated", "제목이 다름(번역 가능성) — 확인 필요");
     }
   }
-  if (!artistOk) review("artist_diff", "가수 표기가 다름(한글/영문 등) — 확인 필요");
+  // 가수 표기만 다른 같은 앨범의 곡: 제목이 완전히 같고 앨범이 같고 길이 차가 2초 이하이며, 앨범 이름이 곡을 가려 줄 만할 때만 확정한다.
+  // 그리고 영상 가수와 원곡 가수(별칭 포함)의 글자 종류가 하나도 겹치지 않아야 한다: 한 종류라도 겹치면 이름을 비교할 수 있었는데 달랐다는 뜻이다
+  // (다른 가수가 같은 앨범 이름·같은 곡 제목으로 앨범 전체를 다시 부른 음반이 있다). 글자 종류를 못 읽으면 확정하지 않는다.
+  // (제목·길이만 같고 가수·앨범이 확인되지 않은 음원은 커버나 동명이곡일 수 있어 확정하지 않는다.)
+  const scriptsApart = (): boolean => {
+    const a = scriptsOf(artistsOf(track));
+    const b = scriptsOf([...parsed.artists, (video.channelTitle ?? "").replace(/ - Topic$/, "")]);
+    return a.size > 0 && b.size > 0 && ![...a].some((x) => b.has(x));
+  };
+  const albumTrusted = (): boolean => {
+    const pa = normalizeText(parsed.album ?? "");
+    if (pa.length < 3 || COMMON_ALBUMS.has(pa)) return false;
+    const titleBases = new Set(titlesOf(track).map((t) => splitTitle(t).base));
+    // 싱글은 앨범 이름이 곡 이름과 같아서 동명이곡을 걸러 주지 못한다
+    return ![parsed.album ?? "", ...albumsOf(track)].some((a) => titleBases.has(splitTitle(a).base));
+  };
+  if (!artistOk && !(titleExact && albumOk && diff <= ALBUM_ONLY_TOLERANCE_SEC && !GENERIC_TITLE.test(got.base) && albumTrusted() && scriptsApart())) {
+    review("artist_diff", "가수 표기가 다름(한글/영문 등) — 확인 필요");
+  }
   if (!albumKnown) review("album_unknown", "앨범 정보를 읽을 수 없음 — 확인 필요");
   else if (!albumOk) {
     // 같은 곡이 싱글과 정규 앨범에 함께 실리는 일이 흔하다: 제목·한정어·가수가 같고 길이가 거의 같으면 앨범은 따지지 않는다.
@@ -240,8 +320,8 @@ function evaluate(track: SourceTrack, video: VideoInfo): Evaluation {
   }
 
   return reviewReasons.length === 0
-    ? { ...withDiff, artTrack: true, albumOk, rank: 6, outcome: "matched", reasons: [], codes: [] }
-    : { ...withDiff, artTrack: true, albumOk, rank: 5, outcome: "review", reasons: reviewReasons, codes: reviewCodes };
+    ? { ...withDiff, artTrack: true, albumOk, artistOk, rank: 6, outcome: "matched", reasons: [], codes: [] }
+    : { ...withDiff, artTrack: true, albumOk, artistOk, rank: 5, outcome: "review", reasons: reviewReasons, codes: reviewCodes };
 }
 
 /** 곡 하나의 후보들 중 가장 가까운 것(rank가 같으면 앞의 것). 후보가 없으면 undefined. */
@@ -255,8 +335,9 @@ export function closest(evals: Evaluation[]): Evaluation | undefined {
  */
 export function decide(track: SourceTrack, candidates: VideoInfo[]): Verdict {
   const evaluations = candidates.map((c) => evaluate(track, c));
-  // 앨범이 같은 것 → 길이 차가 작은 것, 같으면 검색 순서(먼저 나온 것)
+  // 가수가 같은 것 → 앨범이 같은 것 → 길이 차가 작은 것, 같으면 검색 순서(먼저 나온 것)
   const better = (e: Evaluation, best: Evaluation): boolean => {
+    if (!!e.artistOk !== !!best.artistOk) return !!e.artistOk;
     if (!!e.albumOk !== !!best.albumOk) return !!e.albumOk;
     return (e.durationDiffSec ?? Infinity) < (best.durationDiffSec ?? Infinity);
   };

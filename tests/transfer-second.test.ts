@@ -38,7 +38,7 @@ describe("나중 검색", () => {
     expect(yt.lists.get("pl1")?.videoIds).toEqual(["ea1", "ea2", "ea3"]);
   });
 
-  it("다른 이름이 없으면 같은 가수의 채널 찾기는 한 번만 하고, 그다음 topic 없는 검색어, ISRC 순서로 찾는다", async () => {
+  it("다른 이름이 없으면 topic 없는 검색어(ISRC가 있으면 ISRC)로 찾고, 채널을 알게 되면 그 안에서 찾는다(채널 찾기는 맨 뒤라 쓰지 않는다)", async () => {
     const isrcSong = song(1, { isrc: "USABC2400001" });
     const noIsrc = song(2);
     const audio = enAudio(1, {
@@ -49,11 +49,11 @@ describe("나중 검색", () => {
     const { deps } = makeDeps(yt, fakeSpotify([noIsrc, isrcSong]));
     const r = await runTransfer(deps, { playlistId: "pl", confirmed: true });
     const plain = (t: { title: string }) => `${t.title} Aster Vale`;
-    // 첫 검색(topic) → 1차: ISRC 없는 곡이 가수 채널 찾기, 다른 곡은 같은 가수라 건너뛰고 topic 없는 검색어 → 2차: 각자 다음 방법(ISRC가 있는 곡은 ISRC)
-    expect(yt.searchQueries).toEqual([`${plain(noIsrc)} topic`, `${plain(isrcSong)} topic`, "Aster Vale topic", plain(isrcSong), plain(noIsrc), "USABC2400001"]);
-    expect(yt.channelQueries).toEqual(["Aster Vale topic"]);
+    // 첫 검색(topic) → 2차: ISRC 없는 곡은 topic 없는 검색어, ISRC가 있는 곡은 ISRC(찾아서 가수 채널을 알게 된다) → 3차: ISRC 없는 곡은 그 채널 안에서 제목만으로
+    expect(yt.searchQueries).toEqual([`${plain(noIsrc)} topic`, `${plain(isrcSong)} topic`, plain(noIsrc), "USABC2400001", noIsrc.title]);
+    expect(yt.channelQueries).toEqual([]);
     expect(r.counts).toMatchObject({ added: 1, not_found: 1 });
-    expect(r.stats.methods.artist_channel.tried).toBe(1);
+    expect(r.stats.methods.artist_channel.tried).toBe(0);
   });
 
   it("나중 검색에서 온 가짜 영상도 넣지 않는다", async () => {
@@ -62,34 +62,30 @@ describe("나중 검색", () => {
     const yt = fakeYouTube(bad, { [koQuery(1)]: [], [enQuery(1)]: bad.map((v) => v.id) });
     const { deps } = makeDeps(yt, fakeSpotify([t]));
     const r = await runTransfer(deps, { playlistId: "pl", confirmed: true });
-    expect(yt.searchQueries).toEqual([koQuery(1), "아스터 베일 topic", enQuery(1)]); // 곡당 최대 3번(채널 찾기도 1번으로 센다)
+    expect(yt.searchQueries).toEqual([koQuery(1), enQuery(1), "KRABC2400001"]); // 곡당 최대 3번
     expect(r.counts.not_found).toBe(1);
     expect(yt.postsTo("playlistItems")).toHaveLength(0);
   });
 
   it("한도가 차면 나중 검색 전으로 남기고, 다음에 이미 쓴 방법을 되풀이하지 않고 이어 한다", async () => {
     const w = koWorld(3, true);
-    const yt = fakeYouTube(w.videos, w.search, { searchQuota: 4 }); // 첫 검색 3회 + 1번 곡의 가수 채널 찾기 1회
+    const yt = fakeYouTube(w.videos, w.search, { searchQuota: 4 }); // 첫 검색 3회 + 1번 곡의 다른 언어 이름 1회(찾아서 넣는다)
     const { deps, store } = makeDeps(yt, fakeSpotify(w.tracks));
     const r = await runTransfer(deps, { playlistId: "pl", confirmed: true });
     expect(r.stop).toBe("search-limit");
-    expect(r.counts).toMatchObject({ added: 0, retry: 3 });
-    expect(yt.channelQueries).toEqual(["아스터 베일 topic"]);
+    expect(r.counts).toMatchObject({ added: 1, retry: 2 });
     const rows = await store.listTracks("pl");
-    expect(rows.find((x) => x.trackId === "k1")?.tried).toEqual(["search_topic", "artist_channel"]);
     expect(rows.find((x) => x.trackId === "k2")?.tried).toEqual(["search_topic"]);
     expect(await store.listJobs()).toHaveLength(1); // 끝나지 않았으므로 남는다
     // 음원 못 찾음으로 저장하지 않는다(더 찾을 방법이 남았으므로)
-    for (const t of w.tracks) expect((await store.getResult(t.id, deps.now()))?.outcome).not.toBe("not_found");
+    for (const t of w.tracks.slice(1)) expect((await store.getResult(t.id, deps.now()))?.outcome).not.toBe("not_found");
 
-    const yt2 = fakeYouTube(w.videos, w.search, { playlists: [{ id: "pl1", description: "PLI:pl", videoIds: [] }] });
+    const yt2 = fakeYouTube(w.videos, w.search, { playlists: [{ id: "pl1", description: "PLI:pl", videoIds: ["ea1"] }] });
     const again = makeDeps(yt2, fakeSpotify(w.tracks), { store });
     const r2 = await runTransfer(again.deps, { playlistId: "pl", confirmed: true });
     expect(r2.stop).toBe("finished");
-    // 첫 검색은 다시 하지 않는다. 새 세션이라 2번 곡이 가수 채널을 한 번 찾고(1번 곡은 이미 했으므로 되풀이하지 않는다),
-    // 3번 곡이 다른 언어 이름으로 찾으면서 채널을 알게 되어, 다음 차례에 1·2번 곡은 채널 안 검색으로 찾는다.
-    expect(yt2.searchQueries).toEqual(["아스터 베일 topic", enQuery(3), "달빛 항구 1", "달빛 항구 2"]);
-    expect(yt2.channelQueries).toEqual(["아스터 베일 topic"]);
+    // 첫 검색과 1번 곡의 다른 언어 이름 검색은 되풀이하지 않는다. 2번 곡이 다른 언어 이름으로 찾아 가수 채널을 알게 되므로 3번 곡은 그 채널 안에서 찾는다.
+    expect(yt2.searchQueries).toEqual([enQuery(2), "달빛 항구 3"]);
     expect(r2.counts.added).toBe(3);
     expect(yt2.lists.get("pl1")?.videoIds).toEqual(["ea1", "ea2", "ea3"]);
   });
@@ -103,7 +99,7 @@ describe("나중 검색", () => {
     expect((await store.getResult(t.id, deps.now()))?.outcome).toBe("not_found");
     const again = await runTransfer(deps, { playlistId: "pl2", confirmed: true });
     expect(again.counts.not_found).toBe(1);
-    expect(yt.searchCount()).toBe(3); // 첫 검색 + 가수 채널 찾기 + 다른 언어 이름. 다시 할 때는 저장된 결과를 쓴다
+    expect(yt.searchCount()).toBe(3); // 첫 검색 + 다른 언어 이름 + ISRC. 다시 할 때는 저장된 결과를 쓴다
   });
 
   it("10곡 찾아보기도 나중 검색을 하고, 곡당 3번(30회) 안에서 쓴다", async () => {
@@ -112,7 +108,7 @@ describe("나중 검색", () => {
     const { deps } = makeDeps(yt, fakeSpotify(w.tracks));
     const r = await previewFirstTen(deps, "pl");
     expect(r.items.every((i) => i.status === "matched")).toBe(true);
-    expect(yt.searchCount()).toBe(21); // 첫 검색 10 + 1번 곡의 가수 채널 찾기 1 + 다른 언어 이름 10(1번 곡은 2차)
+    expect(yt.searchCount()).toBe(20); // 첫 검색 10 + 다른 언어 이름 10
     expect(yt.calls.filter((c) => c.method === "POST")).toHaveLength(0);
     // 두 번째 검색은 첫 검색이 모두 끝난 뒤
     expect(yt.searchQueries.slice(0, 10)).toEqual(w.tracks.map((_t, i) => koQuery(i + 1)));

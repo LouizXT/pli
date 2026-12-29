@@ -484,7 +484,7 @@ async function findFirst(ctx: Ctx, track: SourceItem): Promise<Lookup> {
 }
 
 /**
- * 다음에 쓸 나중 검색: 아직 안 쓴 것을 순서대로(가수 채널 안 → 채널 찾기 → 다른 언어 이름 → topic 없이 → ISRC).
+ * 다음에 쓸 나중 검색: 아직 안 쓴 것을 순서대로(가수 채널 안 → 다른 언어 이름 → ISRC → topic 없이 → 채널 찾기).
  * 3번을 다 썼거나 쓸 방법이 없으면 undefined. 채널 안 검색은 채널을 알 때만, 채널 찾기는 채널을 모르고 이 가수를 아직 안 찾았을 때만 쓴다.
  */
 function nextSearch(ctx: Ctx, track: SourceItem, tried: Method[]): { method: LaterMethod; query: string; channelId?: string } | undefined {
@@ -562,6 +562,11 @@ function tallyClosest(ctx: Ctx, statusOf: (id: string) => TrackStatus | undefine
     if (!e || !e.artTrack) ctx.stats.noAudio++;
     if (st === "review" && e?.official) ctx.stats.officialUpload++;
     tally(ctx, e?.codes[0] ?? "no_candidates");
+    // 확인 필요로 끝난 곡: 가장 가까운 후보가 가진 이유 코드 조합(예 `album_diff+artist_diff`)
+    if (st === "review" && e && e.codes.length > 0) {
+      const key = [...e.codes].sort().join("+");
+      ctx.stats.reviewCodes[key] = (ctx.stats.reviewCodes[key] ?? 0) + 1;
+    }
   }
 }
 

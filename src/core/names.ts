@@ -57,7 +57,8 @@ export function aliasQuery(track: SourceTrack): string | undefined {
 
 /** 첫 검색(search_topic) 뒤에 쓰는 방법(순서대로 아직 안 쓴 것) */
 export type LaterMethod = "search_channel" | "artist_channel" | "search_alias" | "search" | "search_isrc";
-export const LATER_METHODS: readonly LaterMethod[] = ["search_channel", "artist_channel", "search_alias", "search", "search_isrc"];
+/** 채널 찾기(artist_channel)와 예전 검색어(search)는 진단에서 효과가 없어 뒤로 보냈다. */
+export const LATER_METHODS: readonly LaterMethod[] = ["search_channel", "search_alias", "search_isrc", "search", "artist_channel"];
 
 /**
  * 나중 검색어. 쓸 수 없으면 undefined.
