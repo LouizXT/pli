@@ -8,6 +8,8 @@ export interface VideoInfo {
   description?: string;
   categoryId?: string;
   durationSec?: number;
+  /** videos.list contentDetails.licensedContent: 콘텐츠 파트너가 소유권을 주장한 영상인가. 읽지 못했으면 undefined. */
+  licensedContent?: boolean;
 }
 
 /** 탈락 이유. `codes`는 `reasons`와 같은 순서의 짧은 코드(진단 정보용, 곡 정보가 들어가지 않는다). */
@@ -20,6 +22,7 @@ const TOPIC_SUFFIX = " - Topic";
 /**
  * 1차 문: YouTube가 자동 생성한 음원(아트 트랙)만 통과.
  * 모든 조건을 만족해야 하며, 값이 없거나 읽을 수 없으면 탈락한다.
+ * 채널 조건은 이름이 ' - Topic'으로 끝나거나 licensedContent가 true일 때(가수 채널로 옮겨진 음원). 나머지(설명란·카테고리)는 모두 그대로 필수다.
  */
 export function isArtTrack(video: Partial<VideoInfo> | null | undefined): ArtTrackResult {
   const reasons: string[] = [];
@@ -35,7 +38,7 @@ export function isArtTrack(video: Partial<VideoInfo> | null | undefined): ArtTra
 
   if (typeof channelTitle !== "string" || channelTitle === "") {
     no("no_channel", "채널 이름 없음");
-  } else if (!channelTitle.endsWith(TOPIC_SUFFIX)) {
+  } else if (!channelTitle.endsWith(TOPIC_SUFFIX) && video.licensedContent !== true) {
     no("not_topic", `채널이 '- Topic'이 아님: ${channelTitle}`);
   }
 
@@ -53,6 +56,72 @@ export function isArtTrack(video: Partial<VideoInfo> | null | undefined): ArtTra
   }
 
   return reasons.length === 0 ? { ok: true } : { ok: false, reasons, codes };
+}
+
+/** 제목에 있어야 하는 음원 표시 */
+const AUDIO_MARKS = /official\s*audio|audio\s*only|[([【]\s*audio\s*[)\]】]|공식\s*음원|음원|公式音源|音源/;
+
+/** 제목에 하나라도 있으면 음원이 아닌 영상(영문 짧은 말은 낱말 경계로) */
+const FORBIDDEN_MARKS = new RegExp(
+  [
+    String.raw`\bmv\b`,
+    String.raw`\bm\/v\b`,
+    String.raw`music\s*video`,
+    "뮤직비디오",
+    String.raw`\blive\b`,
+    "라이브",
+    "ライブ",
+    String.raw`\bperformance\b`,
+    String.raw`\bdance\b`,
+    "안무",
+    String.raw`\blyrics?\b`,
+    "가사",
+    String.raw`\bcover\b`,
+    "커버",
+    "歌ってみた",
+    "弾いてみた",
+    String.raw`\bkaraoke\b`,
+    "노래방",
+    "カラオケ",
+    String.raw`\binst(?:rumental)?\b`,
+    String.raw`\bremix\b`,
+    String.raw`\bsped\s*up\b`,
+    String.raw`\bslowed\b`,
+    String.raw`\bnightcore\b`,
+    String.raw`\b1\s*hours?\b`,
+    "1\\s*시간",
+    String.raw`\bloop\b`,
+    String.raw`\bteaser\b`,
+    "티저",
+    String.raw`\btrailer\b`,
+    String.raw`\breaction\b`,
+    String.raw`\bgameplay\b`,
+    String.raw`\bplaythrough\b`,
+    "플레이\\s*영상",
+    "채보",
+    String.raw`\bchart\b`,
+    String.raw`\bfc\b`,
+    String.raw`\bap\b`,
+    String.raw`\bfull\s*combo\b`,
+    String.raw`\ball\s*perfect\b`,
+    "리듬게임",
+    "音ゲー",
+    "譜面",
+  ].join("|"),
+);
+
+/**
+ * 아트 트랙은 아니지만 소속사·가수가 직접 올린 공식 음원인가. 자동으로 넣지 않는다:
+ * 이 결과는 사람이 직접 고른 경우(addAudio의 confirmed)에만 쓰인다.
+ * 모두 필수: licensedContent가 true, 카테고리 10, 제목에 음원 표시, 제목에 금지 표시가 없음. 값이 없으면 탈락.
+ * (원곡 제목 자체에 금지 낱말이 있어 걸리면 그냥 탈락시킨다: 안전한 쪽.)
+ */
+export function isOfficialAudio(video: Partial<VideoInfo> | null | undefined): boolean {
+  if (!video || typeof video !== "object") return false;
+  if (video.licensedContent !== true || video.categoryId !== "10") return false;
+  if (typeof video.title !== "string" || video.title === "") return false;
+  const t = video.title.normalize("NFKC").toLowerCase();
+  return AUDIO_MARKS.test(t) && !FORBIDDEN_MARKS.test(t);
 }
 
 export interface ParsedDescription {

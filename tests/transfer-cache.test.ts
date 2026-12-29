@@ -7,7 +7,7 @@ import type { SourceItem } from "../src/transfer/types.ts";
 import { SpotifyAuthError } from "../src/web/spotify-api.ts";
 import { artFor, fakeSpotify, fakeYouTube, impostors, makeDeps, song } from "./transfer-helpers.ts";
 
-const q = (t: SourceItem) => `${t.title} ${t.artists[0]}`;
+const q = (t: SourceItem) => `${t.title} ${t.artists[0]} topic`;
 
 /** 1번: 찾음, 2번: 확인 필요(앨범 다름), 3번: 음원 없음(가짜만) */
 function mixed() {
@@ -29,12 +29,13 @@ describe("판정 저장(찾음·확인 필요·음원 없음)", () => {
     const { deps, store } = makeDeps(yt, fakeSpotify(w.tracks));
     const pv = await previewFirstTen(deps, "pl");
     expect(pv.items.map((i) => i.status)).toEqual(["matched", "review", "not_found"]);
-    expect(yt.searchCount()).toBe(3);
+    // 3번 곡은 못 찾아서 3번 찾았다: 첫 검색, 가수 채널 안(1·2번 곡에서 채널을 알았다), topic 없는 예전 검색어
+    expect(yt.searchCount()).toBe(5);
     const results = await Promise.all(w.tracks.map((t) => store.getResult(t.id, deps.now())));
     expect(results.map((r) => r?.outcome)).toEqual(["matched", "review", "not_found"]);
     expect(results[1]).toMatchObject({ reviewIds: ["alt2"], rules: RULES_VERSION });
     const r = await runTransfer(deps, { playlistId: "pl", confirmed: true });
-    expect(yt.searchCount()).toBe(3); // 늘지 않았다
+    expect(yt.searchCount()).toBe(5); // 늘지 않았다
     expect(r.counts).toMatchObject({ added: 1, review: 1, not_found: 1 });
     expect(r.stats.searches).toBe(0);
   });
@@ -52,7 +53,7 @@ describe("판정 저장(찾음·확인 필요·음원 없음)", () => {
     const { deps, store } = makeDeps(yt, fakeSpotify(w.tracks));
     for (const t of w.tracks) await store.putResult({ trackId: t.id, outcome: "not_found", rules: RULES_VERSION - 1, at: deps.now() });
     const r = await runTransfer(deps, { playlistId: "pl", confirmed: true });
-    expect(yt.searchCount()).toBe(3);
+    expect(yt.searchCount()).toBe(5);
     expect(r.counts).toMatchObject({ added: 1, review: 1, not_found: 1 });
   });
 
@@ -103,10 +104,12 @@ describe("판정 저장(찾음·확인 필요·음원 없음)", () => {
     const { deps, store } = makeDeps(yt, fakeSpotify(w.tracks));
     const first = await runTransfer(deps, { playlistId: "pl", confirmed: true }); // 2번이 review라 작업이 남는다
     expect(first.counts.not_found).toBe(1);
-    expect(yt.searchCount()).toBe(3);
+    expect(yt.searchCount()).toBe(5);
     await resetNotFound(store, "pl", [t3.id], deps.now());
     const again = await runTransfer(deps, { playlistId: "pl", confirmed: true });
-    expect(yt.searchCount()).toBe(4); // 3번 곡만 다시 검색
+    // 3번 곡만 다시 검색: 채널을 모르니 첫 검색 → 가수 채널 찾기 → topic 없는 예전 검색어
+    expect(yt.searchCount()).toBe(8);
+    expect(yt.channelQueries).toEqual(["Aster Vale topic"]);
     expect(again.counts.not_found).toBe(1);
   });
 });

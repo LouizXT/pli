@@ -1,4 +1,4 @@
-import type { TrackStatus } from "./types.ts";
+import { METHODS, type Method, type TrackStatus } from "./types.ts";
 
 // 이 기기에 남기는 값(IndexedDB). Spotify 플레이리스트 id·곡 id, YouTube 영상 id·플레이리스트 id·채널 id, 상태, 시각만.
 // 제목·가수·앨범·이메일·토큰은 넣지 않는다. 아래 검증 함수가 허용한 이름 외의 값은 저장 전에 버린다.
@@ -22,6 +22,10 @@ export interface TrackRecord {
   videoId?: string;
   /** review 후보(1차 문을 통과한 영상 id) */
   reviewIds?: string[];
+  /** retry 상태에서 이미 쓴 검색 방법의 이름(첫 검색 포함). 곡 정보는 아니다. */
+  tried?: Method[];
+  /** 사람이 이 영상을 직접 골랐다(matched·adding일 때만). 이어서 옮길 때 공식 업로드도 넣을 수 있게 한다. */
+  confirmed?: true;
   updatedAt: number;
 }
 
@@ -90,12 +94,16 @@ export function cleanTrack(v: unknown): TrackRecord | undefined {
   if (!isStr(o.playlistId) || !isStr(o.trackId) || !isNum(o.updatedAt)) return undefined;
   if (typeof o.status !== "string" || !STATUSES.includes(o.status as TrackStatus)) return undefined;
   const reviewIds = Array.isArray(o.reviewIds) && o.reviewIds.every(isStr) ? [...o.reviewIds] : undefined;
+  // 아는 이름만 받는다(모르는 이름이 섞이면 버린다).
+  const tried = Array.isArray(o.tried) ? (o.tried.filter((m): m is Method => METHODS.includes(m as Method)) as Method[]) : undefined;
   return {
     playlistId: o.playlistId,
     trackId: o.trackId,
     status: o.status as TrackStatus,
     ...(isStr(o.videoId) ? { videoId: o.videoId } : {}),
     ...(reviewIds ? { reviewIds } : {}),
+    ...(tried && tried.length > 0 ? { tried } : {}),
+    ...(o.confirmed === true ? { confirmed: true as const } : {}),
     updatedAt: o.updatedAt,
   };
 }
@@ -194,6 +202,8 @@ const DB_NAME = "pli";
  * 스키마 버전. 모양을 바꾸면 올리고 `upgradeDb`에 그 버전으로 가는 단계를 더한다(앞 단계는 그대로 둔다).
  * 1: jobs, tracks(+byPlaylist), results
  * 2: results에 byAt 색인(만료된 결과 정리). 기존 값은 건드리지 않는다.
+ * (4단계: 곡 기록에 선택 필드 `tried`(시도한 검색 방법 이름)와 `confirmed`(직접 골랐는지)가 늘었을 뿐이라 버전을 올리지 않는다.
+ *  옛 코드는 모르는 필드를 버리므로 안전하다.)
  * (3단계: 저장소·색인은 그대로다. 작업에 선택 필드 `rules`, 곡 상태에 값 `retry`가 늘었을 뿐이고, 읽는 쪽이 없는 값을 허용하므로 버전을 올리지 않는다.
  *  옛 코드가 새 값을 읽으면 모르는 상태의 곡 기록만 건너뛰어 처음부터 다시 찾는다.)
  */

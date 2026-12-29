@@ -4,7 +4,7 @@ import { artDesc, artVideo } from "./helpers.ts";
 import type { SourceItem } from "../src/transfer/types.ts";
 import { artFor, fakeSpotify, fakeYouTube, impostors, makeDeps, song } from "./transfer-helpers.ts";
 
-const q = (t: { title: string; artists: string[] }) => `${t.title} ${t.artists[0]}`;
+const q = (t: { title: string; artists: string[] }) => `${t.title} ${t.artists[0]} topic`;
 const CH = "UCasterTopic";
 const upItems = (...ts: SourceItem[]) => ts.map((t) => ({ videoId: artFor(t).id, title: t.title }));
 const channelCalls = (yt: ReturnType<typeof fakeYouTube>) => yt.calls.filter((c) => (c.path === "channels" && c.params.get("id")) || (c.path === "playlistItems" && (c.params.get("playlistId") ?? "").startsWith("UU-")));
@@ -18,7 +18,7 @@ describe("가수 채널(검색 한도를 쓰지 않음)", () => {
     expect(r.counts.added).toBe(2);
     expect(yt.searchCount()).toBe(1); // b는 채널에서 찾았다
     expect(yt.lists.get("pl1")?.videoIds).toEqual([artFor(a).id, artFor(b).id]);
-    expect(r.stats.methods.channel).toEqual({ tried: 1, found: 1 });
+    expect(r.stats.methods.channel).toMatchObject({ tried: 1, found: 1 });
   });
 
   it("검색보다 나중에 채널을 알게 되면, 못 찾은 곡은 두 번째 검색 전에 채널로 찾는다", async () => {

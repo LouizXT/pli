@@ -1,4 +1,4 @@
-import { isArtTrack, parseArtTrackDescription, type VideoInfo } from "./art-track.ts";
+import { isArtTrack, isOfficialAudio, parseArtTrackDescription, type VideoInfo } from "./art-track.ts";
 import { albumsOf, artistsOf, titlesOf, type Lang } from "./names.ts";
 
 /**
@@ -32,6 +32,8 @@ export interface Evaluation {
   durationDiffSec?: number;
   /** 1차 문(음원) 통과 여부 */
   artTrack: boolean;
+  /** 아트 트랙은 아니지만 소속사·가수가 올린 공식 음원 후보(사람이 확인해야 한다. 자동으로는 절대 넣지 않는다) */
+  official?: true;
   /** 앨범 이름이 같은가(앨범을 못 읽었거나 다르면 false) */
   albumOk?: boolean;
   /** 얼마나 가까운 후보인가(클수록 가깝다). 곡마다 가장 가까운 후보의 이유를 세는 데 쓴다. */
@@ -46,8 +48,10 @@ export interface Evaluation {
 export interface Verdict {
   status: "matched" | "review" | "not_found";
   videoId?: string;
-  /** 1차 문을 통과한 후보 중 review 대상 */
+  /** 1차 문을 통과한 후보 중 review 대상(아트 트랙 후보 먼저, 공식 업로드 나중) */
   reviewIds: string[];
+  /** review인데 후보가 모두 공식 업로드(아트 트랙 후보 없음) */
+  officialOnly: boolean;
   evaluations: Evaluation[];
 }
 
@@ -63,7 +67,7 @@ export const ALBUM_ONLY_TOLERANCE_SEC = 2;
  * 판정 규칙의 버전. isArtTrack·decide의 규칙이나 검색어를 바꾸면 올린다.
  * 저장된 판정 결과(곡→영상)는 이 값이 같을 때만 쓴다.
  */
-export const RULES_VERSION = 2;
+export const RULES_VERSION = 3;
 
 const VERSION_MARKERS: [string, RegExp][] = [
   ["live", /\blive\b|라이브|ライブ/],
@@ -118,8 +122,45 @@ export function splitTitle(raw: string): { base: string; qualifiers: string } {
   return { base: norm(rest), qualifiers: quals.filter((q) => q !== "").sort().join("|") };
 }
 
+/** 공식 업로드는 길이 차 3초 이하일 때만 후보가 된다 */
+export const OFFICIAL_TOLERANCE_SEC = 3;
+/** 공식 업로드 후보의 가까운 정도: 아트 트랙 확인 필요(5)보다 낮고 아트 트랙 탈락(최대 4)보다 높다. */
+const OFFICIAL_RANK = 4.5;
+
 /** 탈락 코드별 가까운 정도(통과한 단계가 많을수록 큼). 음원이 아니면 0, 확인 필요 5, 확정 6. */
 const REJECT_RANK: Record<string, number> = { no_parse: 1, no_duration: 1, version_diff: 2, duration_diff: 3, title_diff: 4 };
+
+/**
+ * 공식 업로드(소속사·가수가 올린 음원)는 절대 matched가 되지 않는다. 최대 review.
+ * 모두 만족해야 review: 영상 제목에 곡의 본제목(2글자 이상)이 들어 있음, 영상 제목이나 채널 이름에 가수 이름(2글자 이상)이 들어 있음,
+ * 길이 차 3초 이하, 버전 표기가 같음. 아니면 rejected.
+ */
+function evaluateOfficial(track: SourceTrack, video: VideoInfo, base: Omit<Evaluation, "artTrack" | "rank" | "outcome" | "reasons" | "codes">): Evaluation {
+  const no = (reason: string): Evaluation => ({ ...base, artTrack: false, rank: 0, outcome: "rejected", reasons: [reason], codes: ["official_diff"] });
+  if (typeof video.durationSec !== "number" || !Number.isFinite(video.durationSec)) return no("공식 업로드지만 길이를 읽을 수 없음");
+  const diff = Math.abs(video.durationSec - track.durationMs / 1000);
+  const title = norm(video.title ?? "");
+  const channel = norm(video.channelTitle ?? "");
+  const titleOk = titlesOf(track).some((t) => {
+    const b = splitTitle(t).base;
+    return b.length >= 2 && title.includes(b);
+  });
+  const artistOk = artistsOf(track)
+    .map(norm)
+    .some((a) => a.length >= 2 && (title.includes(a) || channel.includes(a)));
+  const versionOk = versionMarkers([...titlesOf(track), ...albumsOf(track)].join(" ")) === versionMarkers(video.title ?? "");
+  if (!titleOk || !artistOk || diff > OFFICIAL_TOLERANCE_SEC || !versionOk) return { ...no("공식 업로드지만 곡과 맞지 않음(제목·가수·길이·버전)"), durationDiffSec: diff };
+  return {
+    ...base,
+    durationDiffSec: diff,
+    artTrack: false,
+    official: true,
+    rank: OFFICIAL_RANK,
+    outcome: "review",
+    reasons: ["소속사나 가수가 올린 공식 음원 — 들어 보고 확인"],
+    codes: ["official_upload"],
+  };
+}
 
 function evaluate(track: SourceTrack, video: VideoInfo): Evaluation {
   const base = {
@@ -131,7 +172,10 @@ function evaluate(track: SourceTrack, video: VideoInfo): Evaluation {
     description: video.description,
   };
   const gate = isArtTrack(video);
-  if (!gate.ok) return { ...base, artTrack: false, rank: 0, outcome: "rejected", reasons: gate.reasons, codes: gate.codes };
+  if (!gate.ok) {
+    if (isOfficialAudio(video)) return evaluateOfficial(track, video, base);
+    return { ...base, artTrack: false, rank: 0, outcome: "rejected", reasons: gate.reasons, codes: gate.codes };
+  }
 
   const reject = (code: string, reason: string): Evaluation => ({ ...base, artTrack: true, rank: REJECT_RANK[code] ?? 1, outcome: "rejected", reasons: [reason], codes: [code] });
 
@@ -219,8 +263,10 @@ export function decide(track: SourceTrack, candidates: VideoInfo[]): Verdict {
   const matched = evaluations
     .filter((e) => e.outcome === "matched")
     .reduce<Evaluation | undefined>((best, e) => (!best || better(e, best) ? e : best), undefined);
-  const reviewIds = evaluations.filter((e) => e.outcome === "review").map((e) => e.videoId);
-  if (matched) return { status: "matched", videoId: matched.videoId, reviewIds, evaluations };
-  if (reviewIds.length > 0) return { status: "review", reviewIds, evaluations };
-  return { status: "not_found", reviewIds: [], evaluations };
+  const reviews = evaluations.filter((e) => e.outcome === "review");
+  // 아트 트랙 후보 먼저, 공식 업로드 나중
+  const reviewIds = [...reviews.filter((e) => !e.official), ...reviews.filter((e) => e.official)].map((e) => e.videoId);
+  if (matched) return { status: "matched", videoId: matched.videoId, reviewIds, officialOnly: false, evaluations };
+  if (reviewIds.length > 0) return { status: "review", reviewIds, officialOnly: reviews.every((e) => e.official), evaluations };
+  return { status: "not_found", reviewIds: [], officialOnly: false, evaluations };
 }

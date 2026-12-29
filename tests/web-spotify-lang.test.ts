@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { KEYS } from "../src/web/store.ts";
 import { createSpotifyClient, type GetOptions, type SpotifyClient } from "../src/web/spotify-api.ts";
 import { createSpotifySource } from "../src/web/spotify-tracks.ts";
-import { secondQuery, songLang } from "../src/core/names.ts";
+import { laterQuery, songLang, topicQuery } from "../src/core/names.ts";
 import { fakeFetch, json, makeDeps } from "./web-helpers.ts";
 
 // 지어낸 곡. 같은 곡을 언어별 이름으로 돌려주는 가짜 Spotify
@@ -106,11 +106,17 @@ describe("검색어", () => {
     expect(songLang({ title: "月明かり" })).toBe("ja");
     expect(songLang({ title: "Moonlit" })).toBe("en");
   });
-  it("두 번째 검색어: 다른 언어 별칭 → 없으면 ISRC → 없으면 없음", () => {
+  it("나중 검색어: 가수 채널 안(곡 언어 제목만) / 다른 언어 이름 + topic / 첫 검색어 + topic / ISRC", () => {
     const names = { en: { title: "Moonlit Harbor", artist: "Aster Vale" }, ko: { title: "달빛 항구", artist: "아스터 베일" } };
-    expect(secondQuery({ ...base, isrc: "KRABC2400001", names })).toEqual({ kind: "alias", q: "Moonlit Harbor Aster Vale" });
-    expect(secondQuery({ ...base, isrc: "KRABC2400001" })).toEqual({ kind: "isrc", q: "KRABC2400001" });
-    expect(secondQuery({ ...base })).toBeUndefined();
-    expect(secondQuery({ ...base, isrc: "not-an-isrc" })).toBeUndefined();
+    const t = { ...base, isrc: "KRABC2400001", names };
+    expect(laterQuery(t, "search_channel")).toBe("달빛 항구");
+    expect(laterQuery(t, "search_alias")).toBe("Moonlit Harbor Aster Vale topic");
+    expect(laterQuery(t, "artist_channel")).toBe("아스터 베일 topic");
+    expect(laterQuery(t, "search")).toBe("달빛 항구 아스터 베일");
+    expect(topicQuery(t)).toBe("달빛 항구 아스터 베일 topic");
+    expect(laterQuery(t, "search_isrc")).toBe("KRABC2400001");
+    expect(laterQuery({ ...base }, "search_alias")).toBeUndefined();
+    expect(laterQuery({ ...base }, "search_isrc")).toBeUndefined();
+    expect(laterQuery({ ...base, isrc: "not-an-isrc" }, "search_isrc")).toBeUndefined();
   });
 });

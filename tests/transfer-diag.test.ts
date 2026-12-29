@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { buildDiagnostics, sumStats } from "../src/transfer/diagnostics.ts";
 import { runTransfer } from "../src/transfer/engine.ts";
 import { cleanJob, cleanTrack } from "../src/transfer/store.ts";
+import { emptyStats } from "../src/transfer/types.ts";
 import { enAudio, enQuery, fakeSpotify, fakeYouTube, impostors, koQuery, koSong, makeDeps, song } from "./transfer-helpers.ts";
 
 describe("진단: 방법별 표와 가장 가까운 후보의 이유", () => {
@@ -22,9 +23,12 @@ describe("진단: 방법별 표와 가장 가까운 후보의 이유", () => {
     const { deps } = makeDeps(yt, fakeSpotify([t1, t2, t3]));
     const r = await runTransfer(deps, { playlistId: "pl", confirmed: true });
     expect(r.counts).toMatchObject({ added: 1, not_found: 2 });
-    expect(r.stats.methods.search).toEqual({ tried: 3, found: 0 });
-    expect(r.stats.methods.search2_alias).toEqual({ tried: 3, found: 1 });
-    expect(r.stats.methods.search2_isrc).toEqual({ tried: 0, found: 0 });
+    // 3번 곡의 첫 검색에서 가수 채널을 알게 되어 나머지 곡은 채널 안 검색을 먼저 쓴다. 그다음 다른 언어 이름 + topic.
+    expect(r.stats.methods.search_topic).toEqual({ tried: 3, found: 0, candidates: 5, audio: 1 }); // 후보 5개 중 음원은 1개
+    expect(r.stats.methods.search_channel).toMatchObject({ tried: 3, found: 0 });
+    expect(r.stats.methods.search_alias).toEqual({ tried: 3, found: 1, candidates: 6, audio: 2 });
+    expect(r.stats.methods.search_isrc.tried).toBe(0);
+    expect(r.stats.searches).toBe(9);
     expect(r.stats.noAudio).toBe(1);
     // 곡마다 하나씩: 2번은 가짜 중 첫 이유, 3번은 길이 차
     expect(r.stats.codes.duration_diff).toBe(1);
@@ -39,16 +43,18 @@ describe("진단: 방법별 표와 가장 가까운 후보의 이유", () => {
     const text = buildDiagnostics(r.counts, r.stats);
     for (const bad of ["달빛", "Moonlit", "Aster", "아스터", "Tides", "물결", "KRABC", "UCaster", "ea1", "Secret List Name", "pl1"]) expect(text).not.toContain(bad);
     const parsed = JSON.parse(text) as { methods: Record<string, { tried: number; found: number }>; closestCodes: Record<string, number>; noAudio: number };
-    expect(Object.keys(parsed.methods).sort()).toEqual(["channel", "search", "search2_alias", "search2_isrc"]);
+    expect(Object.keys(parsed.methods).sort()).toEqual(["artist_channel", "channel", "search", "search_alias", "search_channel", "search_isrc", "search_topic"]);
     expect(parsed.noAudio).toBe(0);
     expect(parsed.closestCodes).toEqual({ duration_diff: 1 });
   });
 
   it("합계는 방법별로 더한다", () => {
-    const a = { tracks: 1, searches: 1, candidates: 1, codes: { x: 1 }, methods: { search: { tried: 1, found: 1 }, channel: { tried: 0, found: 0 }, search2_alias: { tried: 0, found: 0 }, search2_isrc: { tried: 0, found: 0 } }, noAudio: 1, appended: 0 };
+    const a = { ...emptyStats(), tracks: 1, searches: 1, candidates: 1, codes: { x: 1 }, noAudio: 1, officialUpload: 1 };
+    a.methods.search_topic = { tried: 1, found: 1, candidates: 4, audio: 2 };
     const sum = sumStats([a, a]);
-    expect(sum.methods.search).toEqual({ tried: 2, found: 2 });
+    expect(sum.methods.search_topic).toEqual({ tried: 2, found: 2, candidates: 8, audio: 4 });
     expect(sum.noAudio).toBe(2);
+    expect(sum.officialUpload).toBe(2);
     expect(sum.codes.x).toBe(2);
   });
 });

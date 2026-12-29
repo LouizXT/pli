@@ -40,8 +40,10 @@ export const koSong = (n: number, over: Partial<SourceItem> = {}): SourceItem =>
   names: { en: { title: `Moonlit Harbor ${n}`, artist: "Aster Vale" }, ko: { title: `달빛 항구 ${n}`, artist: "아스터 베일" } },
   ...over,
 });
-export const koQuery = (n: number) => `달빛 항구 ${n} 아스터 베일`;
-export const enQuery = (n: number) => `Moonlit Harbor ${n} Aster Vale`;
+/** 첫 검색어: 곡의 언어 이름 + 가수 + topic */
+export const koQuery = (n: number) => `달빛 항구 ${n} 아스터 베일 topic`;
+/** 다른 언어(영어) 이름으로 하는 나중 검색어(검색어 뒤에 topic이 붙는다) */
+export const enQuery = (n: number) => `Moonlit Harbor ${n} Aster Vale topic`;
 
 /** 그 곡의 영어 이름 음원(Topic 채널) */
 export const enAudio = (n: number, over: Partial<VideoInfo> = {}): VideoInfo =>
@@ -86,6 +88,8 @@ export interface FakeOptions {
   hideNewPlaylistReads?: number;
   /** 채널 id → 업로드 목록. status가 있으면 그 오류로 거절 */
   uploads?: Record<string, { status?: number; items: { videoId: string; title: string }[] }>;
+  /** 채널 찾기(search.list type=channel) 결과: 검색어 → 채널 */
+  channelSearch?: Record<string, { channelId: string; title: string }[]>;
   /** 모든 요청을 이 오류로 거절(경로 접두사 → 응답) */
   failPath?: Record<string, { status: number; reason: string; details?: string }>;
 }
@@ -99,6 +103,7 @@ export interface Post {
 export function fakeYouTube(videos: VideoInfo[], searchMap: Record<string, string[]>, opts: FakeOptions = {}) {
   const calls: { method: string; path: string; params: URLSearchParams }[] = [];
   const searchQueries: string[] = [];
+  const channelQueries: string[] = [];
   const posts: Post[] = [];
   const lists = new Map<string, { description: string; videoIds: string[]; hiddenUntil?: number }>();
   let listReads = 0;
@@ -122,6 +127,10 @@ export function fakeYouTube(videos: VideoInfo[], searchMap: Record<string, strin
       searches++;
       searchQueries.push(url.searchParams.get("q") ?? "");
       if (opts.searchQuota !== undefined && searches > opts.searchQuota) return err(403, "quotaExceeded");
+      if (url.searchParams.get("type") === "channel") {
+        channelQueries.push(url.searchParams.get("q") ?? "");
+        return ok({ items: (opts.channelSearch?.[url.searchParams.get("q") ?? ""] ?? []).map((c) => ({ id: { channelId: c.channelId }, snippet: { channelTitle: c.title } })) });
+      }
       return ok({ items: (searchMap[url.searchParams.get("q") ?? ""] ?? []).map((id) => ({ id: { videoId: id } })) });
     }
     if (path === "videos") {
@@ -132,7 +141,7 @@ export function fakeYouTube(videos: VideoInfo[], searchMap: Record<string, strin
           .map((v) => ({
             id: v.id,
             snippet: { title: v.title, channelTitle: v.channelTitle, channelId: v.channelId, description: v.description, categoryId: v.categoryId },
-            contentDetails: { duration: `PT${v.durationSec ?? 0}S` },
+            contentDetails: { duration: `PT${v.durationSec ?? 0}S`, ...(v.licensedContent !== undefined ? { licensedContent: v.licensedContent } : {}) },
           })),
       });
     }
@@ -193,7 +202,7 @@ export function fakeYouTube(videos: VideoInfo[], searchMap: Record<string, strin
     }
     return err(400, "unexpected");
   };
-  return { fetch: fetchFn, calls, posts, searchQueries, lists, searchCount: () => searches, insertCalls: () => inserts, postsTo: (p: string) => posts.filter((x) => x.path === p) };
+  return { fetch: fetchFn, calls, posts, searchQueries, channelQueries, lists, searchCount: () => searches, insertCalls: () => inserts, postsTo: (p: string) => posts.filter((x) => x.path === p) };
 }
 
 export function fakeSpotify(tracks: SourceItem[], over: { me?: string; owner?: string; name?: string; skipped?: number } = {}): SpotifySource {

@@ -27,29 +27,64 @@ export function namesIn(track: SourceTrack, lang: Lang): { title: string; artist
 
 export const queryOf = (n: { title: string; artist: string }): string => `${n.title} ${n.artist}`.trim().replace(/\s+/g, " ");
 
-/** 첫 번째 검색어: 곡의 언어로 된 제목 + 첫 번째 가수. */
+/** 곡의 언어로 된 제목 + 첫 번째 가수(topic을 붙이지 않은 검색어. 유튜브 뮤직에서 직접 찾을 때도 이걸 쓴다). */
 export function firstQuery(track: SourceTrack): string {
   return queryOf(namesIn(track, songLang(track)));
+}
+
+/** 첫 검색어(search_topic): 곡의 언어로 된 제목 + 첫 번째 가수 + topic. 자동 생성 음원은 "- Topic" 채널에 올라오므로 topic을 붙여 본다. 실제로 잘 나오는지는 진단(방법별 audio·candidates)으로 비교한다. */
+export function topicQuery(track: SourceTrack): string {
+  const q = firstQuery(track);
+  return q === "" ? "" : `${q} topic`;
 }
 
 const ISRC = /^[A-Za-z]{2}[A-Za-z0-9]{3}\d{7}$/;
 const squash = (s: string) => s.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
 
-export type SecondQuery = { kind: "alias" | "isrc"; q: string };
-
-/** 두 번째 검색어: 첫 검색과 다른 언어 이름이 있으면 그 이름, 없으면 ISRC. 둘 다 없으면 undefined. */
-export function secondQuery(track: SourceTrack): SecondQuery | undefined {
+/** 다른 언어 이름으로 만든 검색어(첫 검색과 다른 것만). 없으면 undefined. */
+export function aliasQuery(track: SourceTrack): string | undefined {
   const first = squash(firstQuery(track));
   const lang = songLang(track);
   for (const l of LANGS) {
     if (l === lang || !track.names?.[l]) continue;
     const q = queryOf(namesIn(track, l));
-    if (q !== "" && squash(q) !== first) return { kind: "alias", q };
+    if (q !== "" && squash(q) !== first) return q;
   }
   // 기본 이름(브라우저 언어)이 첫 검색과 다른 경우도 별칭이다.
   const primary = queryOf({ title: track.title, artist: track.artists[0] ?? "" });
-  if (primary !== "" && squash(primary) !== first) return { kind: "alias", q: primary };
-  return track.isrc && ISRC.test(track.isrc) ? { kind: "isrc", q: track.isrc.toUpperCase() } : undefined;
+  return primary !== "" && squash(primary) !== first ? primary : undefined;
+}
+
+/** 첫 검색(search_topic) 뒤에 쓰는 방법(순서대로 아직 안 쓴 것) */
+export type LaterMethod = "search_channel" | "artist_channel" | "search_alias" | "search" | "search_isrc";
+export const LATER_METHODS: readonly LaterMethod[] = ["search_channel", "artist_channel", "search_alias", "search", "search_isrc"];
+
+/**
+ * 나중 검색어. 쓸 수 없으면 undefined.
+ * search_channel: 가수 채널 안에서 곡의 언어 제목만(채널 id는 부르는 쪽이 붙인다) / artist_channel: 가수의 "- Topic" 채널 찾기용 `가수 topic` /
+ * search_alias: 다른 언어 이름 + topic / search: topic 없는 첫 검색어(예전 방식) / search_isrc: ISRC.
+ */
+export function laterQuery(track: SourceTrack, method: LaterMethod): string | undefined {
+  switch (method) {
+    case "search_channel": {
+      const t = namesIn(track, songLang(track)).title.trim();
+      return t === "" ? undefined : t;
+    }
+    case "artist_channel": {
+      const a = namesIn(track, songLang(track)).artist.trim();
+      return a === "" ? undefined : `${a} topic`.replace(/\s+/g, " ");
+    }
+    case "search_alias": {
+      const q = aliasQuery(track);
+      return q ? `${q} topic` : undefined;
+    }
+    case "search": {
+      const q = firstQuery(track);
+      return q === "" ? undefined : q;
+    }
+    case "search_isrc":
+      return track.isrc && ISRC.test(track.isrc) ? track.isrc.toUpperCase() : undefined;
+  }
 }
 
 /** 비교에 쓰는 모든 이름(기본 이름 + 별칭). 빈 문자열은 뺀다. */

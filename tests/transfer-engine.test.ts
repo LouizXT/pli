@@ -5,7 +5,7 @@ import { RULES_VERSION } from "../src/core/match.ts";
 import { artFor, fakeSpotify, fakeYouTube, impostors, makeDeps, song } from "./transfer-helpers.ts";
 import type { SourceItem } from "../src/transfer/types.ts";
 
-const q = (t: SourceItem) => `${t.title} ${t.artists[0]}`;
+const q = (t: SourceItem) => `${t.title} ${t.artists[0]} topic`;
 
 /** n곡짜리 세계: 곡마다 진짜 음원 1개 + 가짜 4개. 가짜가 검색 1위. */
 function world(n: number) {
@@ -377,7 +377,7 @@ describe("저장과 진단에는 곡 정보가 없다", () => {
     const text = buildDiagnostics(r.counts, r.stats);
     for (const bad of ["Moonlit", "Aster", "Tides", "Beat Player", "Lyric Channel", "game-", "mv-", "Secret List Name", "pl1"]) expect(text).not.toContain(bad);
     const parsed = JSON.parse(text) as { searches: number; candidates: number; closestCodes: Record<string, number> };
-    expect(parsed.searches).toBe(1);
+    expect(parsed.searches).toBe(3); // 첫 검색, 가수 채널 찾기, topic 없는 예전 검색어
     expect(parsed.candidates).toBe(4);
     expect(Object.keys(parsed.closestCodes)).toContain("not_topic");
   });

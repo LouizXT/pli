@@ -3,7 +3,7 @@ import { loadReviewItems, resolveReview, runTransfer } from "../src/transfer/eng
 import type { SourceItem } from "../src/transfer/types.ts";
 import { artFor, fakeSpotify, fakeYouTube, impostors, makeDeps, song, type FakeOptions } from "./transfer-helpers.ts";
 
-const q = (t: SourceItem) => `${t.title} ${t.artists[0]}`;
+const q = (t: SourceItem) => `${t.title} ${t.artists[0]} topic`;
 
 function world(n: number) {
   const tracks = Array.from({ length: n }, (_, i) => song(i + 1));

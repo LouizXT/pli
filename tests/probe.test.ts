@@ -11,7 +11,7 @@ const matchFile = (ids: string[]): MatchFile => ({
   playlistId: "p",
   searches: ids.length,
   skipped: { local: 0, episode: 0, empty: 0 },
-  tracks: ids.map((id) => ({ ...track, verdict: { status: "matched", videoId: id, reviewIds: [], evaluations: [] } })),
+  tracks: ids.map((id) => ({ ...track, verdict: { status: "matched", videoId: id, reviewIds: [], officialOnly: false, evaluations: [] } })),
 });
 
 describe("transfer", () => {

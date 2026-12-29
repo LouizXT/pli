@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { firstQuery } from "../core/names.ts";
 import { PREVIEW_COUNT, loadReviewItems, previewFirstTen, resetNotFound, resolveReview, runQueue, type PreviewResult, type Progress, type ResolveChoice, type ReviewItem, type RunResult } from "../transfer/engine.ts";
 import { buildDiagnostics, sumCounts, sumStats } from "../transfer/diagnostics.ts";
 import { createScreenLock, withTransferLock, type LockManagerLike } from "../transfer/locks.ts";
 import type { JobRecord } from "../transfer/store.ts";
-import { SETTLED, emptyCounts, type StopReason } from "../transfer/types.ts";
+import { SETTLED, emptyCounts, type SourceItem, type StopReason } from "../transfer/types.ts";
 import { parseVideoId } from "../transfer/youtube.ts";
 import type { GoogleSession } from "./google.ts";
 import type { PlaylistView } from "./playlists.ts";
@@ -17,7 +18,7 @@ const STOP_TEXT: Record<StopReason, (resetText: string) => string> = {
   finished: () => "",
   paused: () => "멈췄어요. 「이어서 옮기기」를 누르면 계속해요.",
   quota: (t) => `오늘 YouTube 하루 한도를 다 썼어요. ${t} 이후에 「이어서 옮기기」를 눌러 주세요.`,
-  "search-limit": (t) => `오늘 찾기 한도를 다 썼어요. 이미 찾은 곡은 넣었어요. 못 찾은 곡의 두 번째 검색은 ${t} 이후에 「이어서 옮기기」를 누르면 이어서 해요.`,
+  "search-limit": (t) => `오늘 찾기 한도를 다 썼어요. 이미 찾은 곡은 넣었어요. 못 찾은 곡의 나머지 검색은 ${t} 이후에 「이어서 옮기기」를 누르면 이어서 해요.`,
   auth: () => "Google 연결이 풀렸어요. 다시 연결한 뒤 「이어서 옮기기」를 눌러 주세요.",
   "account-changed": () => "처음 시작할 때와 다른 Google 계정이에요. 원래 계정으로 다시 연결해 주세요.",
   "no-channel": () => "이 Google 계정에는 YouTube 채널이 없어요. YouTube에서 채널을 먼저 만든 뒤 다시 해 주세요.",
@@ -31,6 +32,10 @@ const STOP_TEXT: Record<StopReason, (resetText: string) => string> = {
 const NEEDS_GOOGLE: ReadonlySet<StopReason> = new Set(["auth", "account-changed", "permission"]);
 /** 오류 코드를 같이 보여 줄 멈춤(곡 정보·토큰이 없는 짧은 코드) */
 const SHOWS_CODE: ReadonlySet<StopReason> = new Set(["network", "error", "api-disabled", "permission", "spotify-auth", "auth"]);
+
+const NOT_FOUND_NOTE = "앱이 찾지 못한 곡이에요. 유튜브 뮤직에는 있을 수 있어요. 뮤직비디오나 다른 영상으로 대신하지 않아요.";
+const NOT_AUDIO_TEXT = "공식 음원 영상이 아니라서 넣지 않았어요. 유튜브 뮤직에서 곡의 「공유」 링크를 복사해 주세요.";
+const MUSIC_SEARCH = "https://music.youtube.com/search?q=";
 
 const fmtDur = (s?: number) => (s === undefined ? "" : `${Math.floor(s / 60)}:${String(Math.round(s % 60)).padStart(2, "0")}`);
 const artistLine = (a: string[]) => a.join(", ");
@@ -154,36 +159,47 @@ export function Transfer({ client, google, googleOn, reconnect, spotifyLogin, vi
     }
   };
 
+  /** 처리한 곡의 상태를 화면에 반영한다: 이전 상태(확인 필요 또는 음원 못 찾음)의 개수를 줄이고 새 상태를 늘린다. */
+  const applyRow = (playlistId: string, trackId: string, status: keyof ReturnType<typeof emptyCounts>, videoId?: string) => {
+    setReviews((cur) => ({ ...cur, [playlistId]: (cur[playlistId] ?? []).filter((x) => x.track.id !== trackId) }));
+    setResults((cur) =>
+      cur.map((x) => {
+        if (x.playlistId !== playlistId) return x;
+        const prev = x.rows.find((row) => row.trackId === trackId)?.status;
+        const counts = { ...x.counts };
+        if (prev) counts[prev] -= 1;
+        counts[status] += 1;
+        return { ...x, counts, rows: x.rows.map((row) => (row.trackId === trackId ? { ...row, status, ...(videoId ? { videoId } : {}) } : row)) };
+      }),
+    );
+    void refreshJobs();
+  };
+
   const resolve = async (playlistId: string, trackId: string, choice: ResolveChoice): Promise<string | undefined> => {
     if (!google) return "Google을 먼저 연결해 주세요.";
     const store = await getStore();
     if (!store) return "저장 공간을 쓸 수 없어요.";
     const deps = makeEngineDeps({ client, google, store });
-    const out = await withTransferLock(locks(), () => resolveReview(deps, playlistId, trackId, choice));
+    // 끝난 작업은 저장 값이 지워져 있어서, 결과 화면이 들고 있는 작업과 곡 기록으로 되살린다.
+    const res = results.find((x) => x.playlistId === playlistId);
+    const fallback = res?.job ? { job: res.job, rows: res.rows } : undefined;
+    const out = await withTransferLock(locks(), () => resolveReview(deps, playlistId, trackId, choice, fallback));
     if (out.status === "busy") return "다른 탭에서 옮기는 중이에요.";
     const r = out.value;
     if (!r.ok) {
-      if (r.reason === "not-audio") return `음원 영상이 아니라서 넣지 않았어요. (${r.reasons[0] ?? ""})`;
+      if (r.reason === "not-audio") return NOT_AUDIO_TEXT;
       if (r.reason === "stop") {
         const code = SHOWS_CODE.has(r.stop) && r.detail ? ` (오류 코드: ${r.detail})` : "";
         if (!r.kept) return `${STOP_TEXT[r.stop](resetText())}${code}`;
         // 고른 영상은 matched로 남아 있다: 목록에서 빼고 이어서 옮기기에서 넣는다.
-        setReviews((cur) => ({ ...cur, [playlistId]: (cur[playlistId] ?? []).filter((x) => x.track.id !== trackId) }));
-        setResults((cur) => cur.map((x) => (x.playlistId !== playlistId ? x : { ...x, counts: { ...x.counts, review: x.counts.review - 1, matched: x.counts.matched + 1 } })));
-        void refreshJobs();
-        return `${STOP_TEXT[r.stop](resetText())}${code} 고른 영상은 기억해 뒀어요. 「이어서 옮기기」를 누르면 넣어요.`;
+        applyRow(playlistId, trackId, "matched", choice.kind === "video" ? choice.videoId : undefined);
+        // 곡이 목록에서 빠지면 곡 줄의 안내도 사라지므로 화면 위에 보여 준다.
+        setMessage(`${STOP_TEXT[r.stop](resetText())}${code} 고른 영상은 기억해 뒀어요. 「이어서 옮기기」를 누르면 넣어요.`);
+        return undefined;
       }
       return "이어서 옮기기를 한 번 눌러 상태를 다시 읽어 주세요.";
     }
-    setReviews((cur) => ({ ...cur, [playlistId]: (cur[playlistId] ?? []).filter((x) => x.track.id !== trackId) }));
-    setResults((cur) =>
-      cur.map((x) =>
-        x.playlistId !== playlistId
-          ? x
-          : { ...x, counts: { ...x.counts, review: x.counts.review - 1, [r.status]: x.counts[r.status] + 1 }, rows: x.rows.map((row) => (row.trackId === trackId ? { ...row, status: r.status } : row)) },
-      ),
-    );
-    void refreshJobs();
+    applyRow(playlistId, trackId, r.status, choice.kind === "video" ? choice.videoId : undefined);
     return undefined;
   };
 
@@ -233,7 +249,7 @@ export function Transfer({ client, google, googleOn, reconnect, spotifyLogin, vi
         </div>
       )}
       {!running && mode !== "confirm" && (
-        <p className="muted small">「먼저 {PREVIEW_COUNT}곡만 찾아보기」는 못 찾은 곡을 한 번 더 찾아서 검색을 최대 {PREVIEW_COUNT * 2}회까지 써요.</p>
+        <p className="muted small">「먼저 {PREVIEW_COUNT}곡만 찾아보기」는 못 찾은 곡을 더 찾아서 곡마다 최대 3번, 검색을 최대 {PREVIEW_COUNT * 3}회까지 써요.</p>
       )}
       {!running && (needGoogle || selectedIds.length === 0) && (
         <p className="muted small">{needGoogle ? "Google을 연결하고 " : ""}플레이리스트를 고르면 시작할 수 있어요. 「먼저 {PREVIEW_COUNT}곡만 찾아보기」는 하나만 골라야 해요.</p>
@@ -244,7 +260,7 @@ export function Transfer({ client, google, googleOn, reconnect, spotifyLogin, vi
           <p>
             내 YouTube 계정에 <strong>비공개 플레이리스트 {selectedIds.length}개</strong>를 만들고 최대 <strong>{maxSongs}곡</strong>을 넣어요. 이미 만들어 둔 것이 있으면 거기에 이어서 넣어요.
           </p>
-          <p className="muted small">음원 영상만 넣고, 없는 곡은 건너뛰어요. 하루 한도 때문에 며칠에 나눠 옮길 수 있어요. 옮기는 동안 이 화면을 켜 두세요.</p>
+          <p className="muted small">음원 영상만 넣고, 못 찾은 곡은 건너뛰어요. 곡마다 검색은 최대 3번 해요. 하루 한도 때문에 며칠에 나눠 옮길 수 있어요. 옮기는 동안 이 화면을 켜 두세요.</p>
           <div className="actions">
             <button
               className="btn primary"
@@ -316,8 +332,8 @@ function ProgressBar({ progress }: { progress: Progress }) {
     <>
       <progress max={progress.total} value={done} aria-label="진행" />
       <p className="small">
-        {done} / {progress.total}곡 · 넣음 {c.added} · 확인 필요 {c.review} · 음원 없음 {c.not_found}
-        {c.retry > 0 ? ` · 다시 찾을 곡 ${c.retry}` : ""} · 검색 {progress.searches}회
+        {done} / {progress.total}곡 · 넣음 {c.added} · 확인 필요 {c.review} · 음원 못 찾음 {c.not_found}
+        {c.retry > 0 ? ` · 더 찾을 곡 ${c.retry}` : ""} · 검색 {progress.searches}회
       </p>
     </>
   );
@@ -349,7 +365,7 @@ function PreviewView({ result, resetText, onSpotifyLogin }: { result: PreviewRes
             )}
             {it.status === "not_found" && (
               <span className="small">
-                음원이 없어요. 다른 영상으로 대신하지 않아요.
+                음원을 못 찾았어요. {NOT_FOUND_NOTE}
                 {it.rejectedReasons.length > 0 && <span className="muted"> ({it.rejectedReasons.join(" / ")})</span>}
               </span>
             )}
@@ -380,7 +396,7 @@ function countPreview(r: PreviewResult) {
   return c;
 }
 
-function CandidateList({ cands }: { cands: { videoId: string; title?: string; channelTitle?: string; durationSec?: number; reasons: string[] }[] }) {
+function CandidateList({ cands }: { cands: { videoId: string; title?: string; channelTitle?: string; durationSec?: number; official?: boolean; reasons: string[] }[] }) {
   return (
     <ul className="cands">
       {cands.map((c) => (
@@ -388,6 +404,7 @@ function CandidateList({ cands }: { cands: { videoId: string; title?: string; ch
           <a href={`${YT_WATCH}${c.videoId}`} target="_blank" rel="noreferrer noopener">
             {c.title ?? "영상"}
           </a>{" "}
+          {c.official && <strong className="small">공식 업로드</strong>}{" "}
           <span className="muted">
             {c.channelTitle ?? ""} {fmtDur(c.durationSec)} — {c.reasons.join(", ")}
           </span>
@@ -445,12 +462,12 @@ function Summary({
       <ul className="stats">
         <li>넣음 {total.added}곡</li>
         <li>확인 필요 {total.review}곡</li>
-        <li>음원 없음 {total.not_found}곡</li>
+        <li>음원 못 찾음 {total.not_found}곡</li>
         <li>건너뜀 {skipped}곡</li>
         {dup > 0 && <li>중복 {dup}곡</li>}
         {total.pending + total.retry + total.matched + total.adding > 0 && <li>아직 못 한 곡 {total.pending + total.retry + total.matched + total.adding}곡</li>}
       </ul>
-      <p className="muted small">「음원 없음」인 곡은 뮤직비디오나 다른 영상으로 대신하지 않아요. YouTube 서비스 약관: <a href="https://www.youtube.com/t/terms" target="_blank" rel="noreferrer noopener">https://www.youtube.com/t/terms</a></p>
+      <p className="muted small">「음원 못 찾음」은 앱이 찾지 못한 곡이에요. 유튜브 뮤직에는 있을 수 있어요. 뮤직비디오나 다른 영상으로 대신하지 않아요. YouTube 서비스 약관: <a href="https://www.youtube.com/t/terms" target="_blank" rel="noreferrer noopener">https://www.youtube.com/t/terms</a></p>
 
       {results.map((r) => (
         <ReviewSection key={r.playlistId} result={r} items={reviews[r.playlistId] ?? []} resolve={resolve} />
@@ -461,19 +478,17 @@ function Summary({
         if (nf.length === 0) return null;
         return (
           <details key={r.playlistId}>
-            <summary className="sum">음원 없음 · {r.name} ({nf.length}곡)</summary>
-            <p className="muted small">찾기 한도(하루 100회)를 써서 곡마다 최대 2번 다시 찾아요. 결과는 7일 동안 저장돼 있어서, 바로 다시 해도 같은 결과일 수 있어요.</p>
+            <summary className="sum">음원 못 찾음 · {r.name} ({nf.length}곡)</summary>
+            <p className="muted small">{NOT_FOUND_NOTE} 유튜브 뮤직에서 곡을 찾아 「공유」 링크를 붙여 넣으면 음원일 때만 넣어요.</p>
+            <p className="muted small">찾기 한도(하루 100회)를 써서 곡마다 최대 3번 찾아요. 결과는 7일 동안 저장돼 있어서, 바로 다시 해도 같은 결과일 수 있어요.</p>
             <button className="btn" disabled={!canRetry} onClick={() => retry(r)}>
-              음원 없음 곡 다시 찾기
+              음원 못 찾은 곡 다시 찾기
             </button>
             <ul className="list">
               {nf.map((x) => {
                 const t = r.tracks.find((y) => y.id === x.trackId);
-                return (
-                  <li key={x.trackId} className="plain">
-                    {t ? `${t.title} — ${artistLine(t.artists)}` : "곡"}
-                  </li>
-                );
+                if (!t) return <li key={x.trackId} className="plain">곡</li>;
+                return <NotFoundRow key={x.trackId} track={t} onResolve={(c) => resolve(r.playlistId, x.trackId, c)} />;
               })}
             </ul>
           </details>
@@ -501,7 +516,7 @@ function Summary({
   );
 }
 
-const STATUS_TEXT = { pending: "대기", retry: "두 번째 검색 전", matched: "찾음", adding: "넣는 중", added: "넣음", review: "확인 필요", not_found: "음원 없음", skipped: "건너뜀", duplicate: "중복" } as const;
+const STATUS_TEXT = { pending: "대기", retry: "더 찾을 곡", matched: "찾음", adding: "넣는 중", added: "넣음", review: "확인 필요", not_found: "음원 못 찾음", skipped: "건너뜀", duplicate: "중복" } as const;
 
 function ReviewSection({ result, items, resolve }: { result: RunResult; items: ReviewItem[]; resolve: (p: string, t: string, c: ResolveChoice) => Promise<string | undefined> }) {
   if (items.length === 0) return null;
@@ -517,19 +532,68 @@ function ReviewSection({ result, items, resolve }: { result: RunResult; items: R
   );
 }
 
-function ReviewRow({ item, onResolve }: { item: ReviewItem; onResolve: (c: ResolveChoice) => Promise<string | undefined> }) {
+/** 링크 붙여넣기 칸 + 「링크로 넣기」. 확인 필요 곡과 못 찾은 곡이 함께 쓴다. */
+function PasteLink({ busy, onPick, setErr }: { busy: boolean; onPick: (id: string) => void; setErr: (m: string | undefined) => void }) {
   const [link, setLink] = useState("");
+  const paste = () => {
+    const id = parseVideoId(link);
+    if (!id) return setErr("YouTube 링크가 아니에요.");
+    setErr(undefined);
+    onPick(id);
+  };
+  return (
+    <div className="cand">
+      <label className="grow small">
+        <span className="muted">YouTube 링크 붙여넣기 (음원 영상만 받아요)</span>
+        <input className="input" type="url" inputMode="url" value={link} onChange={(e) => setLink(e.target.value)} placeholder="https://music.youtube.com/watch?v=…" />
+      </label>
+      <button className="btn" disabled={busy || link.trim() === ""} onClick={paste}>
+        링크로 넣기
+      </button>
+    </div>
+  );
+}
+
+function NotFoundRow({ track, onResolve }: { track: SourceItem; onResolve: (c: ResolveChoice) => Promise<string | undefined> }) {
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string>();
+  return (
+    <li className="plain review">
+      <span className="name">
+        {track.title} <span className="muted small">{artistLine(track.artists)}</span>
+      </span>
+      <span className="small">
+        <a href={`${MUSIC_SEARCH}${encodeURIComponent(firstQuery(track))}`} target="_blank" rel="noreferrer noopener">
+          유튜브 뮤직에서 찾기
+        </a>
+      </span>
+      <PasteLink
+        busy={busy}
+        setErr={setErr}
+        onPick={(videoId) => {
+          setBusy(true);
+          void onResolve({ kind: "video", videoId }).then((m) => {
+            setErr(m);
+            setBusy(false);
+          });
+        }}
+      />
+      {err && (
+        <p className="error small" role="alert">
+          {err}
+        </p>
+      )}
+    </li>
+  );
+}
+
+function ReviewRow({ item, onResolve }: { item: ReviewItem; onResolve: (c: ResolveChoice) => Promise<string | undefined> }) {
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string>();
   const act = async (c: ResolveChoice) => {
     setBusy(true);
     setErr(await onResolve(c));
     setBusy(false);
-  };
-  const paste = () => {
-    const id = parseVideoId(link);
-    if (!id) return setErr("YouTube 링크가 아니에요.");
-    void act({ kind: "video", videoId: id });
   };
   return (
     <li className="plain review">
@@ -543,6 +607,7 @@ function ReviewRow({ item, onResolve }: { item: ReviewItem; onResolve: (c: Resol
             <a href={`${YT_WATCH}${c.videoId}`} target="_blank" rel="noreferrer noopener">
               {c.title ?? "영상"}
             </a>
+            {c.official && <strong> 공식 업로드</strong>}
             <span className="muted"> {c.channelTitle ?? ""} {fmtDur(c.durationSec)} — {c.reasons.join(", ") || "다른 점 없음"}</span>
           </span>
           <button className="btn" disabled={busy} onClick={() => void act({ kind: "video", videoId: c.videoId })}>
@@ -550,15 +615,7 @@ function ReviewRow({ item, onResolve }: { item: ReviewItem; onResolve: (c: Resol
           </button>
         </div>
       ))}
-      <div className="cand">
-        <label className="grow small">
-          <span className="muted">YouTube 링크 붙여넣기 (음원 영상만 받아요)</span>
-          <input className="input" type="url" inputMode="url" value={link} onChange={(e) => setLink(e.target.value)} placeholder="https://www.youtube.com/watch?v=…" />
-        </label>
-        <button className="btn" disabled={busy || link.trim() === ""} onClick={paste}>
-          링크로 넣기
-        </button>
-      </div>
+      <PasteLink busy={busy} setErr={setErr} onPick={(videoId) => void act({ kind: "video", videoId })} />
       <div>
         <button className="btn" disabled={busy} onClick={() => void act({ kind: "skip" })}>
           건너뛰기

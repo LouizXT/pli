@@ -123,6 +123,11 @@ export function createYtHttp(deps: HttpDeps): YtHttp {
   };
 }
 
+export interface ChannelHit {
+  channelId: string;
+  title: string;
+}
+
 /** 채널 업로드 목록의 한 항목(제목과 영상 id만) */
 export interface UploadItem {
   videoId: string;
@@ -139,8 +144,10 @@ export interface MyPlaylist {
 
 /** 읽기와 플레이리스트 만들기. 곡을 넣는 함수는 여기 없다(add-audio.ts에만 있다). */
 export interface YouTube {
-  /** search.list 1회(검색 한도). 영상 id만 돌려준다. */
-  search(query: string): Promise<string[]>;
+  /** search.list 1회(검색 한도). 영상 id만 돌려준다. channelId가 있으면 그 채널 안에서만 찾는다. */
+  search(query: string, channelId?: string): Promise<string[]>;
+  /** search.list type=channel 1회(검색 한도). 채널 id와 이름만 돌려준다. */
+  findChannels(query: string): Promise<ChannelHit[]>;
   /**
    * 채널의 업로드 목록(channels.list contentDetails → playlistItems.list), 최대 10쪽. 검색 한도를 쓰지 않는다.
    * 문서에 없는 동작이라 목록이 없거나(404)·막혀 있거나(403)·비어 있으면 읽은 만큼(없으면 빈 목록)만 돌려준다.
@@ -160,10 +167,11 @@ export interface YouTube {
 
 export function createYouTube(http: YtHttp): YouTube {
   return {
-    async search(query) {
+    async search(query, channelId) {
       const body = await http.get("search", {
         part: "snippet",
         type: "video",
+        ...(channelId ? { channelId } : {}),
         videoCategoryId: "10",
         maxResults: "50",
         q: query,
@@ -172,6 +180,24 @@ export function createYouTube(http: YtHttp): YouTube {
       const items = isObj(body) && Array.isArray(body.items) ? body.items : [];
       return items.map((i) => (isObj(i) && isObj(i.id) ? str(i.id.videoId) : undefined)).filter((id): id is string => !!id);
     },
+    async findChannels(query) {
+      const body = await http.get("search", {
+        part: "snippet",
+        type: "channel",
+        maxResults: "50",
+        q: query,
+        fields: "items(id(channelId),snippet(channelTitle,title))",
+      });
+      const out: ChannelHit[] = [];
+      for (const it of isObj(body) && Array.isArray(body.items) ? body.items : []) {
+        if (!isObj(it)) continue;
+        const channelId = isObj(it.id) ? str(it.id.channelId) : undefined;
+        const sn = isObj(it.snippet) ? it.snippet : {};
+        const title = str(sn.channelTitle) ?? str(sn.title);
+        if (channelId && title) out.push({ channelId, title });
+      }
+      return out;
+    },
     async videos(ids) {
       const out: VideoInfo[] = [];
       for (let i = 0; i < ids.length; i += 50) {
@@ -179,7 +205,7 @@ export function createYouTube(http: YtHttp): YouTube {
           part: "snippet,contentDetails",
           id: ids.slice(i, i + 50).join(","),
           maxResults: "50",
-          fields: "items(id,snippet(title,channelTitle,channelId,description,categoryId),contentDetails(duration))",
+          fields: "items(id,snippet(title,channelTitle,channelId,description,categoryId),contentDetails(duration,licensedContent))",
         });
         for (const it of isObj(body) && Array.isArray(body.items) ? body.items : []) {
           if (!isObj(it)) continue;
@@ -188,6 +214,7 @@ export function createYouTube(http: YtHttp): YouTube {
           const sn = isObj(it.snippet) ? it.snippet : {};
           const cd = isObj(it.contentDetails) ? it.contentDetails : {};
           const durationSec = parseIsoDuration(cd.duration);
+          const licensed = typeof cd.licensedContent === "boolean" ? cd.licensedContent : undefined;
           out.push({
             id,
             title: str(sn.title),
@@ -196,6 +223,7 @@ export function createYouTube(http: YtHttp): YouTube {
             description: str(sn.description),
             categoryId: str(sn.categoryId),
             ...(durationSec !== undefined ? { durationSec } : {}),
+            ...(licensed !== undefined ? { licensedContent: licensed } : {}),
           });
         }
       }

@@ -22,7 +22,7 @@ describe("규모", () => {
     const tracks = Array.from({ length: N }, (_, i) => song(i + 1));
     const videos = tracks.flatMap((t) => [...impostors(t), artFor(t)]);
     const search: Record<string, string[]> = {};
-    for (const t of tracks) search[`${t.title} ${t.artists[0]}`] = [...impostors(t).map((v) => v.id), artFor(t).id];
+    for (const t of tracks) search[`${t.title} ${t.artists[0]} topic`] = [...impostors(t).map((v) => v.id), artFor(t).id];
     const yt = fakeYouTube(videos, search);
     const { deps } = makeDeps(yt, fakeSpotify(tracks));
     calls.n = 0;

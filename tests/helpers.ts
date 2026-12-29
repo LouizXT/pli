@@ -38,6 +38,6 @@ export function ytItem(v: VideoInfo) {
   return {
     id: v.id,
     snippet: { title: v.title, channelTitle: v.channelTitle, description: v.description, categoryId: v.categoryId },
-    contentDetails: { duration: `PT${v.durationSec ?? 0}S` },
+    contentDetails: { duration: `PT${v.durationSec ?? 0}S`, ...(v.licensedContent !== undefined ? { licensedContent: v.licensedContent } : {}) },
   };
 }
