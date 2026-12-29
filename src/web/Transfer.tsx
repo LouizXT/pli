@@ -17,7 +17,7 @@ const STOP_TEXT: Record<StopReason, (resetText: string) => string> = {
   finished: () => "",
   paused: () => "멈췄어요. 「이어서 옮기기」를 누르면 계속해요.",
   quota: (t) => `오늘 YouTube 하루 한도를 다 썼어요. ${t} 이후에 「이어서 옮기기」를 눌러 주세요.`,
-  "search-limit": (t) => `오늘 찾기 한도를 다 썼어요. 이미 찾은 곡은 넣었어요. ${t} 이후에 「이어서 옮기기」를 눌러 주세요.`,
+  "search-limit": (t) => `오늘 찾기 한도를 다 썼어요. 이미 찾은 곡은 넣었어요. 못 찾은 곡의 두 번째 검색은 ${t} 이후에 「이어서 옮기기」를 누르면 이어서 해요.`,
   auth: () => "Google 연결이 풀렸어요. 다시 연결한 뒤 「이어서 옮기기」를 눌러 주세요.",
   "account-changed": () => "처음 시작할 때와 다른 Google 계정이에요. 원래 계정으로 다시 연결해 주세요.",
   "no-channel": () => "이 Google 계정에는 YouTube 채널이 없어요. YouTube에서 채널을 먼저 만든 뒤 다시 해 주세요.",
@@ -232,6 +232,9 @@ export function Transfer({ client, google, googleOn, reconnect, spotifyLogin, vi
           </button>
         </div>
       )}
+      {!running && mode !== "confirm" && (
+        <p className="muted small">「먼저 {PREVIEW_COUNT}곡만 찾아보기」는 못 찾은 곡을 한 번 더 찾아서 검색을 최대 {PREVIEW_COUNT * 2}회까지 써요.</p>
+      )}
       {!running && (needGoogle || selectedIds.length === 0) && (
         <p className="muted small">{needGoogle ? "Google을 연결하고 " : ""}플레이리스트를 고르면 시작할 수 있어요. 「먼저 {PREVIEW_COUNT}곡만 찾아보기」는 하나만 골라야 해요.</p>
       )}
@@ -313,7 +316,8 @@ function ProgressBar({ progress }: { progress: Progress }) {
     <>
       <progress max={progress.total} value={done} aria-label="진행" />
       <p className="small">
-        {done} / {progress.total}곡 · 넣음 {c.added} · 확인 필요 {c.review} · 음원 없음 {c.not_found} · 검색 {progress.searches}회
+        {done} / {progress.total}곡 · 넣음 {c.added} · 확인 필요 {c.review} · 음원 없음 {c.not_found}
+        {c.retry > 0 ? ` · 다시 찾을 곡 ${c.retry}` : ""} · 검색 {progress.searches}회
       </p>
     </>
   );
@@ -444,7 +448,7 @@ function Summary({
         <li>음원 없음 {total.not_found}곡</li>
         <li>건너뜀 {skipped}곡</li>
         {dup > 0 && <li>중복 {dup}곡</li>}
-        {total.pending + total.matched + total.adding > 0 && <li>아직 못 한 곡 {total.pending + total.matched + total.adding}곡</li>}
+        {total.pending + total.retry + total.matched + total.adding > 0 && <li>아직 못 한 곡 {total.pending + total.retry + total.matched + total.adding}곡</li>}
       </ul>
       <p className="muted small">「음원 없음」인 곡은 뮤직비디오나 다른 영상으로 대신하지 않아요. YouTube 서비스 약관: <a href="https://www.youtube.com/t/terms" target="_blank" rel="noreferrer noopener">https://www.youtube.com/t/terms</a></p>
 
@@ -458,7 +462,7 @@ function Summary({
         return (
           <details key={r.playlistId}>
             <summary className="sum">음원 없음 · {r.name} ({nf.length}곡)</summary>
-            <p className="muted small">찾기 한도(하루 100회)를 써서 다시 찾아요. 결과는 7일 동안 저장돼 있어서, 바로 다시 해도 같은 결과일 수 있어요.</p>
+            <p className="muted small">찾기 한도(하루 100회)를 써서 곡마다 최대 2번 다시 찾아요. 결과는 7일 동안 저장돼 있어서, 바로 다시 해도 같은 결과일 수 있어요.</p>
             <button className="btn" disabled={!canRetry} onClick={() => retry(r)}>
               음원 없음 곡 다시 찾기
             </button>
@@ -497,7 +501,7 @@ function Summary({
   );
 }
 
-const STATUS_TEXT = { pending: "대기", matched: "찾음", adding: "넣는 중", added: "넣음", review: "확인 필요", not_found: "음원 없음", skipped: "건너뜀", duplicate: "중복" } as const;
+const STATUS_TEXT = { pending: "대기", retry: "두 번째 검색 전", matched: "찾음", adding: "넣는 중", added: "넣음", review: "확인 필요", not_found: "음원 없음", skipped: "건너뜀", duplicate: "중복" } as const;
 
 function ReviewSection({ result, items, resolve }: { result: RunResult; items: ReviewItem[]; resolve: (p: string, t: string, c: ResolveChoice) => Promise<string | undefined> }) {
   if (items.length === 0) return null;

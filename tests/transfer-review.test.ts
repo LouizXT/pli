@@ -17,7 +17,7 @@ function world(n: number) {
 function reviewWorld(opts: FakeOptions = {}) {
   const w = world(3);
   const t2 = w.tracks[1] as SourceItem;
-  const alt = { ...artFor(t2, "alt2"), description: artFor(t2).description?.replace(t2.album ?? "", "Other Album") };
+  const alt = { ...artFor(t2, "alt2"), durationSec: 203, description: artFor(t2).description?.replace(t2.album ?? "", "Other Album") };
   const videos = [...w.videos.filter((v) => !v.id.includes(t2.id) && v.id !== artFor(t2).id), alt, ...impostors(t2)];
   const yt = fakeYouTube(videos, { ...w.search, [q(t2)]: ["alt2", ...impostors(t2).map((v) => v.id)] }, opts);
   return { ...w, t2, yt };

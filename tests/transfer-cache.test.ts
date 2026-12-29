@@ -12,7 +12,7 @@ const q = (t: SourceItem) => `${t.title} ${t.artists[0]}`;
 /** 1번: 찾음, 2번: 확인 필요(앨범 다름), 3번: 음원 없음(가짜만) */
 function mixed() {
   const [t1, t2, t3] = [song(1), song(2), song(3)] as [SourceItem, SourceItem, SourceItem];
-  const alt = { ...artFor(t2, "alt2"), description: artFor(t2).description?.replace(t2.album ?? "", "Other Album") };
+  const alt = { ...artFor(t2, "alt2"), durationSec: 203, description: artFor(t2).description?.replace(t2.album ?? "", "Other Album") };
   const videos = [...impostors(t1), artFor(t1), alt, ...impostors(t2), ...impostors(t3)];
   const search = {
     [q(t1)]: [...impostors(t1).map((v) => v.id), artFor(t1).id],

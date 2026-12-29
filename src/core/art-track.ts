@@ -3,6 +3,8 @@ export interface VideoInfo {
   id: string;
   title?: string;
   channelTitle?: string;
+  /** 채널 id(그 가수의 "- Topic" 채널 업로드 목록을 읽는 데만 쓴다) */
+  channelId?: string;
   description?: string;
   categoryId?: string;
   durationSec?: number;

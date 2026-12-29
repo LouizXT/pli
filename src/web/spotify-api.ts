@@ -19,9 +19,20 @@ export class SpotifyApiError extends Error {
   }
 }
 
-export interface SpotifyClient {
-  get(pathOrUrl: string): Promise<unknown>;
+export interface GetOptions {
+  /**
+   * `Accept-Language` 값(예: `ko`). 곡·가수·앨범 이름을 그 언어로 받는다.
+   * 이 헤더는 CORS 안전 목록에 있어(값이 `0-9A-Za-z *,-.;=` 128자 이하) 따로 허용을 받을 필요가 없다. `Authorization` 때문에 사전 요청은 어차피 한다.
+   */
+  acceptLanguage?: string;
 }
+
+export interface SpotifyClient {
+  get(pathOrUrl: string, opts?: GetOptions): Promise<unknown>;
+}
+
+/** CORS 안전 목록 값 조건(Fetch 표준): 이 모양이 아니면 헤더를 붙이지 않는다. */
+const SAFE_LANGUAGE = /^[0-9A-Za-z *,\-.;=]{1,128}$/;
 
 export function createSpotifyClient(deps: AuthDeps): SpotifyClient {
   let inflight: Promise<string> | undefined;
@@ -40,22 +51,27 @@ export function createSpotifyClient(deps: AuthDeps): SpotifyClient {
     return inflight;
   };
 
-  const send = (url: string, token: string) =>
-    deps.fetch(url, { headers: { Authorization: `Bearer ${token}` }, credentials: "omit" });
+  const send = (url: string, token: string, lang?: string) =>
+    deps.fetch(url, {
+      headers: { Authorization: `Bearer ${token}`, ...(lang && SAFE_LANGUAGE.test(lang) ? { "Accept-Language": lang } : {}) },
+      credentials: "omit",
+      // 언어만 다른 같은 URL의 응답이 브라우저 캐시로 섞이지 않게 한다(응답의 Vary에 Accept-Language가 없다).
+      cache: "no-store",
+    });
 
   return {
-    async get(pathOrUrl) {
+    async get(pathOrUrl, opts) {
       const url = pathOrUrl.startsWith("https://") ? pathOrUrl : `${API}${pathOrUrl}`;
       if (!url.startsWith(`${API}/`)) throw new SpotifyApiError(0);
       const cur = loadTokens(deps.storage);
       if (!cur) throw new SpotifyAuthError();
       let token = cur.accessToken;
       if (cur.expiresAt - deps.now() < EXPIRY_MARGIN_MS) token = await refresh();
-      let res = await send(url, token);
+      let res = await send(url, token, opts?.acceptLanguage);
       if (res.status === 401) {
         // 갱신은 한 번만. 그래도 401이면 다시 로그인.
         token = await refresh();
-        res = await send(url, token);
+        res = await send(url, token, opts?.acceptLanguage);
         if (res.status === 401) {
           clearTokens(deps.storage);
           throw new SpotifyAuthError();

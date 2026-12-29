@@ -1,10 +1,11 @@
 import { isArtTrack, parseArtTrackDescription, type VideoInfo } from "../core/art-track.ts";
-import { RULES_VERSION, decide, splitTitle, type Evaluation, type Verdict } from "../core/match.ts";
+import { RULES_VERSION, closest, decide, normalizeText, splitTitle, type Evaluation, type Verdict } from "../core/match.ts";
+import { artistsOf, firstQuery, secondQuery, titlesOf } from "../core/names.ts";
 import { SpotifyApiError, SpotifyAuthError } from "../web/spotify-api.ts";
 import { nextPacificMidnight } from "../web/quota.ts";
 import { NotAudioError, addAudio } from "./add-audio.ts";
 import type { JobRecord, TrackRecord, TransferStore } from "./store.ts";
-import { SETTLED, emptyCounts, emptyStats, type Counts, type SourceItem, type Stats, type StopReason, type TrackStatus } from "./types.ts";
+import { SETTLED, emptyCounts, emptyStats, type Counts, type Method, type SourceItem, type Stats, type StopReason, type TrackStatus } from "./types.ts";
 import { YouTubeError, hasMarker, markerFor, sanitizeCode, type YouTube, type YtHttp } from "./youtube.ts";
 
 export interface SpotifySource {
@@ -65,12 +66,35 @@ class SearchLimit extends Error {}
 const RETRIES = 3;
 const backoff = (n: number) => 1000 * 2 ** n;
 
+/** 가수 채널의 업로드 목록: 본제목 → 영상 id들 */
+type UploadIndex = Map<string, string[]>;
+
 interface Ctx {
   deps: EngineDeps;
   stats: Stats;
   searchBlocked: boolean;
+  /** 이번에 찾아 본 곡(진단용). 곡마다 가장 가까웠던 후보를 함께 기억한다. */
+  searched: Set<string>;
+  best: Map<string, Evaluation>;
+  /** 정규화한 가수 이름 → 그 가수의 "- Topic" 채널 id. 세션 동안 메모리에만 둔다. */
+  channels: Map<string, string>;
+  /** 채널 id → 업로드 목록(읽지 못해 포기한 채널은 null) */
+  uploads: Map<string, UploadIndex | null>;
+  /** 채널 방법을 이미 써 본 곡 */
+  channelTried: Set<string>;
+  tallied: boolean;
 }
-const makeCtx = (deps: EngineDeps): Ctx => ({ deps, stats: emptyStats(), searchBlocked: false });
+const makeCtx = (deps: EngineDeps): Ctx => ({
+  deps,
+  stats: emptyStats(),
+  searchBlocked: false,
+  searched: new Set(),
+  best: new Map(),
+  channels: new Map(),
+  uploads: new Map(),
+  channelTried: new Set(),
+  tallied: false,
+});
 
 const checkPause = (ctx: Ctx) => {
   if (ctx.deps.signal?.aborted) throw new Stop("paused");
@@ -213,8 +237,6 @@ class Run {
 
 // ---------- 곡 찾기 ----------
 
-const searchQuery = (t: SourceItem) => `${t.title} ${t.artists[0] ?? ""}`.trim();
-
 type Lookup =
   | { kind: "cached"; videoId: string }
   | { kind: "verdict"; verdict: Verdict; fromCache: boolean }
@@ -222,11 +244,111 @@ type Lookup =
 
 const NOT_FOUND_VERDICT: Verdict = { status: "not_found", reviewIds: [], evaluations: [] };
 
+/** 판정 결과를 저장한다(찾음·확인 필요·음원 없음). 음원 없음은 두 번째 검색까지 끝낸 뒤에만 저장한다. */
+async function persist(ctx: Ctx, track: SourceItem, verdict: Verdict) {
+  const { store, now } = ctx.deps;
+  const at = now();
+  if (verdict.status === "matched" && verdict.videoId) await store.putResult({ trackId: track.id, outcome: "matched", videoId: verdict.videoId, rules: RULES_VERSION, at });
+  else if (verdict.status === "review" && verdict.reviewIds.length > 0) await store.putResult({ trackId: track.id, outcome: "review", reviewIds: verdict.reviewIds, rules: RULES_VERSION, at });
+  else if (verdict.status === "not_found") await store.putResult({ trackId: track.id, outcome: "not_found", rules: RULES_VERSION, at });
+}
+
+/** 판정하고 곡마다 가장 가까웠던 후보를 기억한다. */
+function judge(ctx: Ctx, track: SourceItem, videos: VideoInfo[]): Verdict {
+  const verdict = decide(track, videos);
+  ctx.searched.add(track.id);
+  const c = closest(verdict.evaluations);
+  const cur = ctx.best.get(track.id);
+  if (c && (!cur || c.rank > cur.rank)) ctx.best.set(track.id, c);
+  return verdict;
+}
+
+const mergeVideos = (a: VideoInfo[], b: VideoInfo[]): VideoInfo[] => {
+  const seen = new Set(a.map((v) => v.id));
+  return [...a, ...b.filter((v) => !seen.has(v.id))];
+};
+
+/** 검색 결과에서 원하는 가수의 "- Topic" 채널 id를 기억한다(이름이 같은 다른 가수일 수 있어 확정에는 쓰지 않는다: 영상은 판정을 따로 거친다). */
+function learnChannels(ctx: Ctx, track: SourceItem, videos: VideoInfo[]) {
+  const wanted = new Set(artistsOf(track).map(normalizeText).filter((a) => a !== ""));
+  for (const v of videos) {
+    if (!v.channelId || !isArtTrack(v).ok) continue;
+    const name = normalizeText((v.channelTitle ?? "").replace(/ - Topic$/, ""));
+    if (wanted.has(name) && !ctx.channels.has(name)) ctx.channels.set(name, v.channelId);
+  }
+}
+
+const CHANNEL_MAX_IDS = 20;
+
+async function uploadIndex(ctx: Ctx, channelId: string): Promise<UploadIndex | undefined> {
+  if (ctx.uploads.has(channelId)) return ctx.uploads.get(channelId) ?? undefined;
+  const list = await read(ctx, () => ctx.deps.yt.channelUploads(channelId));
+  if (list.length === 0) {
+    ctx.uploads.set(channelId, null); // 비었거나 읽을 수 없다: 이 채널은 포기한다
+    return undefined;
+  }
+  const index: UploadIndex = new Map();
+  for (const u of list) {
+    const base = splitTitle(u.title).base;
+    const ids = index.get(base);
+    if (ids) ids.push(u.videoId);
+    else index.set(base, [u.videoId]);
+  }
+  ctx.uploads.set(channelId, index);
+  return index;
+}
+
+const count = (ctx: Ctx, m: Method, found?: boolean) => {
+  const st = ctx.stats.methods[m];
+  if (found === undefined) st.tried++;
+  else if (found) st.found++;
+};
+
 /**
- * 저장된 판정 → 검색 1회 → videos.list → decide(). YouTube에 아무것도 쓰지 않는다.
- * 저장된 판정(찾음·확인 필요·음원 없음)은 규칙 버전이 같을 때만 쓴다. 확인 필요 후보는 쓰기 전에 videos.list와 1차 문으로 다시 확인한다.
+ * 가수 채널 방법(검색 한도를 쓰지 않는다): 곡의 가수 "- Topic" 채널을 알고 있으면 그 업로드 목록에서 제목이 맞는 영상만 골라 videos.list로 읽는다.
+ * 곡마다 한 번만 쓴다. 채널을 모르거나 이미 썼으면 undefined, 목록을 못 읽었으면 빈 배열.
  */
-async function lookup(ctx: Ctx, track: SourceItem): Promise<Lookup> {
+async function viaChannel(ctx: Ctx, track: SourceItem): Promise<VideoInfo[] | undefined> {
+  if (ctx.channelTried.has(track.id)) return undefined;
+  const channelId = artistsOf(track)
+    .map((a) => ctx.channels.get(normalizeText(a)))
+    .find((c): c is string => !!c);
+  if (!channelId) return undefined;
+  ctx.channelTried.add(track.id);
+  count(ctx, "channel");
+  const index = await uploadIndex(ctx, channelId);
+  if (!index) return [];
+  const ids = [...new Set(titlesOf(track).flatMap((t) => index.get(splitTitle(t).base) ?? []))].slice(0, CHANNEL_MAX_IDS);
+  const videos = ids.length > 0 ? await read(ctx, () => ctx.deps.yt.videos(ids)) : [];
+  ctx.stats.candidates += videos.length;
+  return videos;
+}
+
+/** search.list 1회 + videos.list. 검색 한도가 찼으면 undefined. */
+async function searchVideos(ctx: Ctx, query: string): Promise<VideoInfo[] | undefined> {
+  const { yt } = ctx.deps;
+  ctx.stats.searches++; // 호출 전에 센다: 실패한 검색도 한도를 썼을 수 있다
+  let ids: string[];
+  try {
+    ids = await read(ctx, () => yt.search(query), true);
+  } catch (e) {
+    if (e instanceof SearchLimit) {
+      ctx.searchBlocked = true;
+      return undefined;
+    }
+    throw e;
+  }
+  const videos: VideoInfo[] = ids.length > 0 ? await read(ctx, () => yt.videos(ids)) : [];
+  ctx.stats.candidates += videos.length;
+  return videos;
+}
+
+/**
+ * 첫 찾기: 저장된 판정 → 가수 채널 → 검색 1회 → videos.list → decide(). YouTube에 아무것도 쓰지 않는다.
+ * 저장된 판정(찾음·확인 필요·음원 없음)은 규칙 버전이 같을 때만 쓴다. 확인 필요 후보는 쓰기 전에 videos.list와 1차 문으로 다시 확인한다.
+ * 새로 찾은 not_found는 저장하지 않는다(두 번째 검색이 남아 있다). `fromCache: false`인 not_found가 그 표시다.
+ */
+async function findFirst(ctx: Ctx, track: SourceItem): Promise<Lookup> {
   const { store, now, yt } = ctx.deps;
   const hit = await store.getResult(track.id, now());
   if (hit) {
@@ -241,27 +363,71 @@ async function lookup(ctx: Ctx, track: SourceItem): Promise<Lookup> {
       await store.deleteResult(track.id); // 후보가 더는 음원이 아니다: 저장된 판정을 버리고 다시 찾는다
     } else await store.deleteResult(track.id);
   }
-  if (ctx.searchBlocked) return { kind: "blocked" };
-  ctx.stats.searches++; // 호출 전에 센다: 실패한 검색도 한도를 썼을 수 있다
-  let ids: string[];
-  try {
-    ids = await read(ctx, () => yt.search(searchQuery(track)), true);
-  } catch (e) {
-    if (e instanceof SearchLimit) {
-      ctx.searchBlocked = true;
-      return { kind: "blocked" };
+  let pool: VideoInfo[] = [];
+  const viaCh = await viaChannel(ctx, track);
+  if (viaCh && viaCh.length > 0) {
+    const v = judge(ctx, track, viaCh);
+    if (v.status === "matched") {
+      count(ctx, "channel", true);
+      await persist(ctx, track, v);
+      return { kind: "verdict", verdict: v, fromCache: false };
     }
-    throw e;
+    pool = viaCh;
   }
-  const videos: VideoInfo[] = ids.length > 0 ? await read(ctx, () => yt.videos(ids)) : [];
-  ctx.stats.candidates += videos.length;
-  const verdict = decide(track, videos);
-  for (const ev of verdict.evaluations) if (ev.outcome === "rejected") for (const c of ev.codes) tally(ctx, c);
-  const at = now();
-  if (verdict.status === "matched" && verdict.videoId) await store.putResult({ trackId: track.id, outcome: "matched", videoId: verdict.videoId, rules: RULES_VERSION, at });
-  else if (verdict.status === "review" && verdict.reviewIds.length > 0) await store.putResult({ trackId: track.id, outcome: "review", reviewIds: verdict.reviewIds, rules: RULES_VERSION, at });
-  else if (verdict.status === "not_found") await store.putResult({ trackId: track.id, outcome: "not_found", rules: RULES_VERSION, at });
+  if (ctx.searchBlocked) return { kind: "blocked" };
+  count(ctx, "search");
+  const found = await searchVideos(ctx, firstQuery(track));
+  if (!found) return { kind: "blocked" };
+  learnChannels(ctx, track, found);
+  const verdict = judge(ctx, track, mergeVideos(pool, found));
+  if (verdict.status !== "not_found") count(ctx, "search", true);
+  if (verdict.status !== "not_found") await persist(ctx, track, verdict);
   return { kind: "verdict", verdict, fromCache: false };
+}
+
+/**
+ * 두 번째 찾기(첫 검색에서 not_found였던 곡, 모든 곡을 한 번씩 찾은 뒤, 곡당 최대 1번): 그 사이 알게 된 가수 채널 → 다른 언어 이름으로 검색, 없으면 ISRC로 검색.
+ * 결과(음원 없음 포함)는 여기서 저장한다. 검색 한도가 찼으면 blocked(저장하지 않는다: 두 번째 검색 전으로 남는다).
+ */
+async function findSecond(ctx: Ctx, track: SourceItem): Promise<Lookup> {
+  let pool: VideoInfo[] = [];
+  const viaCh = await viaChannel(ctx, track);
+  if (viaCh && viaCh.length > 0) {
+    const v = judge(ctx, track, viaCh);
+    if (v.status === "matched") {
+      count(ctx, "channel", true);
+      await persist(ctx, track, v);
+      return { kind: "verdict", verdict: v, fromCache: false };
+    }
+    pool = viaCh;
+  }
+  const sq = secondQuery(track);
+  let verdict: Verdict = pool.length > 0 ? judge(ctx, track, pool) : NOT_FOUND_VERDICT;
+  if (sq) {
+    if (ctx.searchBlocked) return { kind: "blocked" };
+    const method: Method = sq.kind === "alias" ? "search2_alias" : "search2_isrc";
+    count(ctx, method);
+    const found = await searchVideos(ctx, sq.q);
+    if (!found) return { kind: "blocked" };
+    learnChannels(ctx, track, found);
+    verdict = judge(ctx, track, mergeVideos(pool, found));
+    if (verdict.status !== "not_found") count(ctx, method, true);
+  }
+  await persist(ctx, track, verdict);
+  return { kind: "verdict", verdict, fromCache: false };
+}
+
+/** 못 찾았거나 확인 필요로 끝난 곡마다 가장 가까웠던 후보의 이유 하나를 센다. 음원 후보가 없던 곡은 따로 센다. */
+function tallyClosest(ctx: Ctx, statusOf: (id: string) => TrackStatus | undefined) {
+  if (ctx.tallied) return;
+  ctx.tallied = true;
+  for (const id of ctx.searched) {
+    const st = statusOf(id);
+    if (st !== "review" && st !== "not_found") continue;
+    const e = ctx.best.get(id);
+    if (!e || !e.artTrack) ctx.stats.noAudio++;
+    tally(ctx, e?.codes[0] ?? "no_candidates");
+  }
 }
 
 // ---------- 곡 넣기 ----------
@@ -285,7 +451,7 @@ async function insertWithRetry(run: Run, trackId: string, videoId: string, ytPla
       } catch (e) {
         if (e instanceof Stop) throw e;
         if (e instanceof NotAudioError) {
-          for (const c of e.codes) tally(ctx, c);
+          for (const c of e.codes) tally(ctx, `add_${c}`);
           return { kind: "rejected", reasons: e.reasons };
         }
         if (!(e instanceof YouTubeError)) throw toStop(ctx, e);
@@ -345,7 +511,7 @@ async function addRow(run: Run, track: SourceItem, ytPlaylistId: string) {
 
 /**
  * 저장 값이 없을 때: 플레이리스트에 이미 들어 있는 음원을 원본 곡과 맞춰 본다. 확정(matched)인 것만 옮긴 곡으로 친다.
- * decide()가 matched가 되려면 본제목(splitTitle의 base)이 같아야 하므로, 본제목으로 곡을 먼저 묶어 두고
+ * decide()가 matched가 되려면 본제목(splitTitle의 base)이 같아야 하므로(별칭 중 하나), 본제목으로 곡을 먼저 묶어 두고
  * 영상마다 같은 본제목의 곡하고만 비교한다(곡 수 × 영상 수 비교를 하지 않는다).
  */
 export async function matchExisting(
@@ -359,10 +525,11 @@ export async function matchExisting(
   const videos = unique.length > 0 ? await read1(() => yt.videos(unique)) : [];
   const byBase = new Map<string, SourceItem[]>();
   for (const t of tracks) {
-    const base = splitTitle(t.title).base;
-    const list = byBase.get(base);
-    if (list) list.push(t);
-    else byBase.set(base, [t]);
+    for (const base of new Set(titlesOf(t).map((x) => splitTitle(x).base))) {
+      const list = byBase.get(base);
+      if (list) list.push(t);
+      else byBase.set(base, [t]);
+    }
   }
   const found = new Map<string, string>();
   for (const v of videos) {
@@ -450,16 +617,19 @@ export async function runTransfer(deps: EngineDeps, opts: RunOptions): Promise<R
   let skippedLocal = 0;
   let repeats = 0;
   let run: Run | undefined;
-  const finish = (stop: StopReason, at?: number): RunResult => ({
-    ...empty(name),
-    stop,
-    ...(at !== undefined ? { resetAt: at } : {}),
-    counts: run ? countRows(run.rows.values()) : emptyCounts(),
-    tracks,
-    rows: run ? [...run.rows.values()] : [],
-    skippedLocal,
-    repeats,
-  });
+  const finish = (stop: StopReason, at?: number): RunResult => {
+    tallyClosest(ctx, (id) => run?.rows.get(id)?.status);
+    return {
+      ...empty(name),
+      stop,
+      ...(at !== undefined ? { resetAt: at } : {}),
+      counts: run ? countRows(run.rows.values()) : emptyCounts(),
+      tracks,
+      rows: run ? [...run.rows.values()] : [],
+      skippedLocal,
+      repeats,
+    };
+  };
 
   try {
     // 소유권: 옮기기 직전에 Spotify에서 다시 읽는다.
@@ -485,11 +655,22 @@ export async function runTransfer(deps: EngineDeps, opts: RunOptions): Promise<R
     let job = await deps.store.getJob(opts.playlistId);
     const channelId = await ensureChannel(ctx, job);
     const now = deps.now();
-    job = { playlistId: opts.playlistId, channelId, order: tracks.map((t) => t.id), createdAt: job?.createdAt ?? now, updatedAt: now, ...(job?.ytPlaylistId ? { ytPlaylistId: job.ytPlaylistId } : {}) };
+    // 옛 규칙으로 끝난 작업을 이어서 하면 옛 "음원 없음"·"확인 필요"·"두 번째 검색 전" 곡을 다시 찾는다. 넣은 곡과 사용자가 건너뛴 곡은 그대로 둔다.
+    const stale = job !== undefined && job.rules !== RULES_VERSION;
+    job = { playlistId: opts.playlistId, channelId, rules: RULES_VERSION, order: tracks.map((t) => t.id), createdAt: job?.createdAt ?? now, updatedAt: now, ...(job?.ytPlaylistId ? { ytPlaylistId: job.ytPlaylistId } : {}) };
     const stored = await deps.store.listTracks(opts.playlistId);
     await deps.store.putJob(job);
     run = new Run(ctx, job, name);
-    for (const r of stored) if (run.index.has(r.trackId)) run.rows.set(r.trackId, r);
+    const reset: TrackRecord[] = [];
+    for (const r of stored) {
+      if (!run.index.has(r.trackId)) continue;
+      if (stale && (r.status === "not_found" || r.status === "review" || r.status === "retry")) {
+        const again: TrackRecord = { playlistId: r.playlistId, trackId: r.trackId, status: "pending", updatedAt: now };
+        reset.push(again);
+        run.rows.set(r.trackId, again);
+      } else run.rows.set(r.trackId, r);
+    }
+    if (reset.length > 0) await deps.store.putTracks(reset);
     const runRef = run;
     await run.setMany(tracks.filter((t) => !runRef.rows.has(t.id)).map((t) => ({ id: t.id, status: "pending" as const })));
     for (const r of run.rows.values()) if (r.status === "added" && r.videoId) run.inPlaylist.add(r.videoId);
@@ -538,25 +719,37 @@ export async function runTransfer(deps: EngineDeps, opts: RunOptions): Promise<R
     }
 
     run.progress();
+    // 결과를 곡 상태에 반영한다. 새로 찾은 not_found는 retry(두 번째 검색 전), 두 번째 검색 뒤의 not_found는 최종이다.
+    const apply = async (t: SourceItem, f: Lookup, second: boolean) => {
+      if (f.kind === "blocked") return; // 검색 한도: 이미 찾은 곡의 추가는 계속한다
+      if (f.kind === "cached") await runRef.set(t.id, "matched", { videoId: f.videoId });
+      else if (f.verdict.status === "matched" && f.verdict.videoId) await runRef.set(t.id, "matched", { videoId: f.verdict.videoId });
+      else if (f.verdict.status === "review") await runRef.set(t.id, "review", { reviewIds: f.verdict.reviewIds });
+      else await runRef.set(t.id, f.fromCache || second ? "not_found" : "retry");
+    };
     for (const t of tracks) {
       checkPause(ctx);
       let row = run.rows.get(t.id);
       if (!row || SETTLED.has(row.status) || row.status === "review") continue;
       if (row.status === "pending") {
-        const f = await lookup(ctx, t);
-        if (f.kind === "blocked") continue; // 검색 한도: 이미 찾은 곡의 추가는 계속한다
-        if (f.kind === "cached") await run.set(t.id, "matched", { videoId: f.videoId });
-        else if (f.verdict.status === "not_found") await run.set(t.id, "not_found");
-        else if (f.verdict.status === "matched" && f.verdict.videoId) await run.set(t.id, "matched", { videoId: f.verdict.videoId });
-        else if (f.verdict.status === "review") await run.set(t.id, "review", { reviewIds: f.verdict.reviewIds });
-        else await run.set(t.id, "not_found");
+        await apply(t, await findFirst(ctx, t), false);
         row = run.rows.get(t.id);
       }
       if (row?.status === "matched") await addRow(run, t, ytPlaylistId);
     }
 
-    const left = [...run.rows.values()].filter((r) => r.status === "pending").length;
-    if (left > 0) throw new Stop("search-limit", resetAt(ctx));
+    // 두 번째 검색: 모든 곡을 한 번씩 찾은 뒤에, 첫 검색에서 못 찾은 곡만, 곡당 한 번.
+    const unfinished = () => [...runRef.rows.values()].filter((r) => r.status === "pending" || r.status === "retry").length;
+    if (![...run.rows.values()].some((r) => r.status === "pending")) {
+      for (const t of tracks) {
+        checkPause(ctx);
+        if (run.rows.get(t.id)?.status !== "retry") continue;
+        await apply(t, await findSecond(ctx, t), true);
+        if (run.rows.get(t.id)?.status === "matched") await addRow(run, t, ytPlaylistId);
+      }
+    }
+
+    if (unfinished() > 0) throw new Stop("search-limit", resetAt(ctx));
     const result = finish("finished");
     if (run.settled()) await deps.store.deleteJob(opts.playlistId); // 끝났으면 저장 값을 지운다
     return result;
@@ -629,33 +822,41 @@ export async function previewFirstTen(deps: EngineDeps, playlistId: string): Pro
     });
     const first = tracks.slice(0, PREVIEW_COUNT);
     ctx.stats.tracks = first.length;
-    for (const track of first) {
-      checkPause(ctx);
-      const f = await lookup(ctx, track);
-      if (f.kind === "blocked") {
-        items.push({ track, status: "blocked", fromCache: false, candidates: [], rejectedReasons: [] });
-        continue;
-      }
-      if (f.kind === "cached") {
-        items.push({ track, status: "matched", videoId: f.videoId, fromCache: true, candidates: [], rejectedReasons: [] });
-        continue;
-      }
+    const toItem = (track: SourceItem, f: Lookup): PreviewItem => {
+      if (f.kind === "blocked") return { track, status: "blocked", fromCache: false, candidates: [], rejectedReasons: [] };
+      if (f.kind === "cached") return { track, status: "matched", videoId: f.videoId, fromCache: true, candidates: [], rejectedReasons: [] };
       const v = f.verdict;
       const cands = v.evaluations.filter((e) => e.artTrack && e.outcome !== "rejected").map(toCandidate);
       const why = [...new Set(v.evaluations.filter((e) => e.outcome === "rejected").flatMap((e) => e.reasons))].slice(0, 3);
-      items.push({
+      return {
         track,
         status: v.status,
         ...(v.status === "matched" && v.videoId ? { videoId: v.videoId } : {}),
         fromCache: f.fromCache,
         candidates: cands,
         rejectedReasons: why,
-      });
+      };
+    };
+    // 첫 찾기를 모두 마친 뒤, 새로 못 찾은 곡만 두 번째로 찾는다(곡당 한 번이라 검색은 최대 PREVIEW_COUNT × 2회).
+    const again: number[] = [];
+    for (const track of first) {
+      checkPause(ctx);
+      const f = await findFirst(ctx, track);
+      items.push(toItem(track, f));
+      if (f.kind === "verdict" && f.verdict.status === "not_found" && !f.fromCache) again.push(items.length - 1);
     }
+    for (const i of again) {
+      checkPause(ctx);
+      const track = (items[i] as PreviewItem).track;
+      const f = await findSecond(ctx, track);
+      items[i] = toItem(track, f);
+    }
+    tallyClosest(ctx, (id) => items.find((it) => it.track.id === id)?.status as TrackStatus | undefined);
     const blocked = items.some((i) => i.status === "blocked");
     return { items, ...(blocked ? { stop: "search-limit" as const, resetAt: resetAt(ctx) } : {}), stats: ctx.stats };
   } catch (e) {
     const s = toStop(ctx, e);
+    tallyClosest(ctx, (id) => items.find((it) => it.track.id === id)?.status as TrackStatus | undefined);
     return { items, stop: s.reason, ...(s.resetAt !== undefined ? { resetAt: s.resetAt } : {}), stats: ctx.stats };
   }
 }

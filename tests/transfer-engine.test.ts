@@ -206,7 +206,7 @@ describe("순서와 자리", () => {
     const w = world(3);
     const [t1, t2, t3] = w.tracks as [SourceItem, SourceItem, SourceItem];
     // 2번 곡은 음원 후보가 애매해(앨범이 다름) 확인 필요가 된다
-    const alt = { ...artFor(t2, "alt2"), description: artFor(t2).description?.replace(t2.album ?? "", "Other Album") };
+    const alt = { ...artFor(t2, "alt2"), durationSec: 203, description: artFor(t2).description?.replace(t2.album ?? "", "Other Album") };
     const videos = [...w.videos.filter((v) => !v.id.includes(t2.id) && v.id !== artFor(t2).id), alt];
     const search = { ...w.search, [q(t2)]: ["alt2"] };
     const yt = fakeYouTube(videos, search);
@@ -223,7 +223,7 @@ describe("순서와 자리", () => {
   it("정렬을 직접 하는 목록이 아니면(manualSortRequired) 끝에 붙이고 센다", async () => {
     const w = world(2);
     const [t1, t2] = w.tracks as [SourceItem, SourceItem];
-    const alt = { ...artFor(t1, "alt1"), description: artFor(t1).description?.replace(t1.album ?? "", "Other Album") };
+    const alt = { ...artFor(t1, "alt1"), durationSec: 203, description: artFor(t1).description?.replace(t1.album ?? "", "Other Album") };
     const videos = [alt, artFor(t2)];
     const yt = fakeYouTube(videos, { [q(t1)]: ["alt1"], [q(t2)]: [artFor(t2).id] }, { insertFault: () => "manual-sort" });
     const { deps } = makeDeps(yt, fakeSpotify(w.tracks));
@@ -376,9 +376,9 @@ describe("저장과 진단에는 곡 정보가 없다", () => {
     const r = await runTransfer(deps, { playlistId: "pl", confirmed: true });
     const text = buildDiagnostics(r.counts, r.stats);
     for (const bad of ["Moonlit", "Aster", "Tides", "Beat Player", "Lyric Channel", "game-", "mv-", "Secret List Name", "pl1"]) expect(text).not.toContain(bad);
-    const parsed = JSON.parse(text) as { searches: number; candidates: number; rejectCodes: Record<string, number> };
+    const parsed = JSON.parse(text) as { searches: number; candidates: number; closestCodes: Record<string, number> };
     expect(parsed.searches).toBe(1);
     expect(parsed.candidates).toBe(4);
-    expect(Object.keys(parsed.rejectCodes)).toContain("not_topic");
+    expect(Object.keys(parsed.closestCodes)).toContain("not_topic");
   });
 });

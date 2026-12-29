@@ -123,6 +123,15 @@ export function createYtHttp(deps: HttpDeps): YtHttp {
   };
 }
 
+/** 채널 업로드 목록의 한 항목(제목과 영상 id만) */
+export interface UploadItem {
+  videoId: string;
+  title: string;
+}
+
+/** 채널 하나에서 읽는 업로드 목록의 쪽 수 상한(50개씩) */
+export const MAX_UPLOAD_PAGES = 10;
+
 export interface MyPlaylist {
   id: string;
   description: string;
@@ -132,6 +141,11 @@ export interface MyPlaylist {
 export interface YouTube {
   /** search.list 1회(검색 한도). 영상 id만 돌려준다. */
   search(query: string): Promise<string[]>;
+  /**
+   * 채널의 업로드 목록(channels.list contentDetails → playlistItems.list), 최대 10쪽. 검색 한도를 쓰지 않는다.
+   * 문서에 없는 동작이라 목록이 없거나(404)·막혀 있거나(403)·비어 있으면 읽은 만큼(없으면 빈 목록)만 돌려준다.
+   */
+  channelUploads(channelId: string): Promise<UploadItem[]>;
   /** videos.list. 읽지 못한 값은 undefined로 둔다(1차 문이 탈락시킨다). 50개씩 나눠 부른다. */
   videos(ids: string[]): Promise<VideoInfo[]>;
   /** channels.list(mine=true). 채널이 없으면 undefined. */
@@ -151,7 +165,7 @@ export function createYouTube(http: YtHttp): YouTube {
         part: "snippet",
         type: "video",
         videoCategoryId: "10",
-        maxResults: "25",
+        maxResults: "50",
         q: query,
         fields: "items(id(videoId))",
       });
@@ -165,7 +179,7 @@ export function createYouTube(http: YtHttp): YouTube {
           part: "snippet,contentDetails",
           id: ids.slice(i, i + 50).join(","),
           maxResults: "50",
-          fields: "items(id,snippet(title,channelTitle,description,categoryId),contentDetails(duration))",
+          fields: "items(id,snippet(title,channelTitle,channelId,description,categoryId),contentDetails(duration))",
         });
         for (const it of isObj(body) && Array.isArray(body.items) ? body.items : []) {
           if (!isObj(it)) continue;
@@ -178,11 +192,44 @@ export function createYouTube(http: YtHttp): YouTube {
             id,
             title: str(sn.title),
             channelTitle: str(sn.channelTitle),
+            ...(str(sn.channelId) ? { channelId: str(sn.channelId) } : {}),
             description: str(sn.description),
             categoryId: str(sn.categoryId),
             ...(durationSec !== undefined ? { durationSec } : {}),
           });
         }
+      }
+      return out;
+    },
+    async channelUploads(channelId) {
+      const out: UploadItem[] = [];
+      try {
+        const ch = await http.get("channels", { part: "contentDetails", id: channelId, fields: "items(contentDetails(relatedPlaylists(uploads)))" });
+        const first = isObj(ch) && Array.isArray(ch.items) ? ch.items[0] : undefined;
+        const related = isObj(first) && isObj(first.contentDetails) && isObj(first.contentDetails.relatedPlaylists) ? first.contentDetails.relatedPlaylists : undefined;
+        const uploads = related ? str(related.uploads) : undefined;
+        if (!uploads) return out;
+        let pageToken: string | undefined;
+        for (let page = 0; page < MAX_UPLOAD_PAGES; page++) {
+          const body = await http.get("playlistItems", {
+            part: "snippet,contentDetails",
+            playlistId: uploads,
+            maxResults: "50",
+            fields: "nextPageToken,items(snippet(title),contentDetails(videoId))",
+            ...(pageToken ? { pageToken } : {}),
+          });
+          for (const it of isObj(body) && Array.isArray(body.items) ? body.items : []) {
+            const videoId = isObj(it) && isObj(it.contentDetails) ? str(it.contentDetails.videoId) : undefined;
+            const title = isObj(it) && isObj(it.snippet) ? str(it.snippet.title) : undefined;
+            if (videoId && title) out.push({ videoId, title });
+          }
+          pageToken = isObj(body) ? str(body.nextPageToken) : undefined;
+          if (!pageToken) break;
+        }
+      } catch (e) {
+        // 업로드 목록은 문서에 없는 동작이다: 없거나 막혀 있으면 포기한다. 한도·로그인·네트워크 오류는 그대로 올린다.
+        if (e instanceof YouTubeError && (e.kind === "not-found" || e.kind === "forbidden" || e.kind === "bad-request")) return out;
+        throw e;
       }
       return out;
     },

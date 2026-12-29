@@ -7,6 +7,8 @@ export interface JobRecord {
   playlistId: string;
   channelId: string;
   ytPlaylistId?: string;
+  /** 이 작업을 마지막으로 이어 한 판정 규칙 버전(RULES_VERSION). 없거나 다르면 옛 음원 없음·확인 필요 곡을 다시 찾는다. */
+  rules?: number;
   /** 원본 순서의 Spotify 곡 id */
   order: string[];
   createdAt: number;
@@ -61,7 +63,7 @@ export interface TransferStore {
   clearAll(): Promise<void>;
 }
 
-const STATUSES: readonly TrackStatus[] = ["pending", "matched", "adding", "added", "review", "not_found", "skipped", "duplicate"];
+const STATUSES: readonly TrackStatus[] = ["pending", "retry", "matched", "adding", "added", "review", "not_found", "skipped", "duplicate"];
 const isStr = (v: unknown): v is string => typeof v === "string" && v.length > 0 && v.length < 200;
 const isNum = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
 
@@ -75,6 +77,7 @@ export function cleanJob(v: unknown): JobRecord | undefined {
     playlistId: o.playlistId,
     channelId: o.channelId,
     ...(isStr(o.ytPlaylistId) ? { ytPlaylistId: o.ytPlaylistId } : {}),
+    ...(isNum(o.rules) ? { rules: o.rules } : {}),
     order: [...o.order],
     createdAt: o.createdAt,
     updatedAt: o.updatedAt,
@@ -191,6 +194,8 @@ const DB_NAME = "pli";
  * 스키마 버전. 모양을 바꾸면 올리고 `upgradeDb`에 그 버전으로 가는 단계를 더한다(앞 단계는 그대로 둔다).
  * 1: jobs, tracks(+byPlaylist), results
  * 2: results에 byAt 색인(만료된 결과 정리). 기존 값은 건드리지 않는다.
+ * (3단계: 저장소·색인은 그대로다. 작업에 선택 필드 `rules`, 곡 상태에 값 `retry`가 늘었을 뿐이고, 읽는 쪽이 없는 값을 허용하므로 버전을 올리지 않는다.
+ *  옛 코드가 새 값을 읽으면 모르는 상태의 곡 기록만 건너뛰어 처음부터 다시 찾는다.)
  */
 export const DB_VERSION = 2;
 

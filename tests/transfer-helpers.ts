@@ -21,8 +21,38 @@ export const artFor = (t: SourceItem, id = `a${t.id}`): VideoInfo =>
     id,
     title: t.title,
     channelTitle: "Aster Vale - Topic",
+    channelId: "UCasterTopic",
     description: artDesc(t.title, t.artists[0] ?? "", t.album ?? ""),
     durationSec: t.durationMs / 1000,
+  });
+
+/** 한글 이름이 기본이고 영어·한글 별칭을 가진 곡(ISRC는 KR). 지어낸 곡. */
+export const koSong = (n: number, over: Partial<SourceItem> = {}): SourceItem => ({
+  id: `k${n}`,
+  title: `달빛 항구 ${n}`,
+  artists: ["아스터 베일"],
+  album: `물결 ${n}`,
+  durationMs: 200_000,
+  isrc: `KRABC240000${n}`.slice(0, 12),
+  titleAliases: [`Moonlit Harbor ${n}`],
+  albumAliases: [`Tides ${n}`],
+  artistAliases: [["Aster Vale"]],
+  names: { en: { title: `Moonlit Harbor ${n}`, artist: "Aster Vale" }, ko: { title: `달빛 항구 ${n}`, artist: "아스터 베일" } },
+  ...over,
+});
+export const koQuery = (n: number) => `달빛 항구 ${n} 아스터 베일`;
+export const enQuery = (n: number) => `Moonlit Harbor ${n} Aster Vale`;
+
+/** 그 곡의 영어 이름 음원(Topic 채널) */
+export const enAudio = (n: number, over: Partial<VideoInfo> = {}): VideoInfo =>
+  artVideo({
+    id: `ea${n}`,
+    title: `Moonlit Harbor ${n}`,
+    channelTitle: "Aster Vale - Topic",
+    channelId: "UCasterTopic",
+    description: artDesc(`Moonlit Harbor ${n}`, "Aster Vale", `Tides ${n}`),
+    durationSec: 200,
+    ...over,
   });
 
 /** 제목·길이가 같지만 음원이 아닌 영상들 */
@@ -54,6 +84,8 @@ export interface FakeOptions {
   createFault?: (n: number) => "lost" | "5xx-applied" | "5xx-not-applied" | undefined;
   /** 새로 만든 플레이리스트가 목록 조회에 처음 몇 번은 안 보이는 지연 */
   hideNewPlaylistReads?: number;
+  /** 채널 id → 업로드 목록. status가 있으면 그 오류로 거절 */
+  uploads?: Record<string, { status?: number; items: { videoId: string; title: string }[] }>;
   /** 모든 요청을 이 오류로 거절(경로 접두사 → 응답) */
   failPath?: Record<string, { status: number; reason: string; details?: string }>;
 }
@@ -66,6 +98,7 @@ export interface Post {
 /** 가짜 YouTube 서버(fetch). 진짜 네트워크는 쓰지 않는다. */
 export function fakeYouTube(videos: VideoInfo[], searchMap: Record<string, string[]>, opts: FakeOptions = {}) {
   const calls: { method: string; path: string; params: URLSearchParams }[] = [];
+  const searchQueries: string[] = [];
   const posts: Post[] = [];
   const lists = new Map<string, { description: string; videoIds: string[]; hiddenUntil?: number }>();
   let listReads = 0;
@@ -87,6 +120,7 @@ export function fakeYouTube(videos: VideoInfo[], searchMap: Record<string, strin
     if (failing) return err(failing.status, failing.reason, failing.details);
     if (path === "search") {
       searches++;
+      searchQueries.push(url.searchParams.get("q") ?? "");
       if (opts.searchQuota !== undefined && searches > opts.searchQuota) return err(403, "quotaExceeded");
       return ok({ items: (searchMap[url.searchParams.get("q") ?? ""] ?? []).map((id) => ({ id: { videoId: id } })) });
     }
@@ -97,12 +131,29 @@ export function fakeYouTube(videos: VideoInfo[], searchMap: Record<string, strin
           .filter((v) => ids.includes(v.id))
           .map((v) => ({
             id: v.id,
-            snippet: { title: v.title, channelTitle: v.channelTitle, description: v.description, categoryId: v.categoryId },
+            snippet: { title: v.title, channelTitle: v.channelTitle, channelId: v.channelId, description: v.description, categoryId: v.categoryId },
             contentDetails: { duration: `PT${v.durationSec ?? 0}S` },
           })),
       });
     }
+    if (path === "channels" && url.searchParams.get("id")) {
+      const cid = url.searchParams.get("id") ?? "";
+      const up = opts.uploads?.[cid];
+      if (up?.status) return err(up.status, "channelNotFound");
+      return ok({ items: up ? [{ contentDetails: { relatedPlaylists: { uploads: `UU-${cid}` } } }] : [] });
+    }
     if (path === "channels") return ok({ items: opts.channelId === null ? [] : [{ id: opts.channelId ?? "chan1" }] });
+    if (path === "playlistItems" && method === "GET" && (url.searchParams.get("playlistId") ?? "").startsWith("UU-")) {
+      const up = opts.uploads?.[(url.searchParams.get("playlistId") ?? "").slice(3)];
+      if (!up) return err(404, "playlistNotFound");
+      const size = Number(url.searchParams.get("maxResults") ?? 5);
+      const from = Number(url.searchParams.get("pageToken") ?? 0);
+      const page = up.items.slice(from, from + size);
+      return ok({
+        ...(from + size < up.items.length ? { nextPageToken: String(from + size) } : {}),
+        items: page.map((i) => ({ snippet: { title: i.title }, contentDetails: { videoId: i.videoId } })),
+      });
+    }
     if (path === "playlists" && method === "GET") {
       listReads++;
       return ok({ items: [...lists].filter(([, l]) => listReads > (l.hiddenUntil ?? 0)).map(([id, l]) => ({ id, snippet: { description: l.description } })) });
@@ -142,7 +193,7 @@ export function fakeYouTube(videos: VideoInfo[], searchMap: Record<string, strin
     }
     return err(400, "unexpected");
   };
-  return { fetch: fetchFn, calls, posts, lists, searchCount: () => searches, insertCalls: () => inserts, postsTo: (p: string) => posts.filter((x) => x.path === p) };
+  return { fetch: fetchFn, calls, posts, searchQueries, lists, searchCount: () => searches, insertCalls: () => inserts, postsTo: (p: string) => posts.filter((x) => x.path === p) };
 }
 
 export function fakeSpotify(tracks: SourceItem[], over: { me?: string; owner?: string; name?: string; skipped?: number } = {}): SpotifySource {

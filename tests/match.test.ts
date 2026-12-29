@@ -63,8 +63,8 @@ describe("decide (판정)", () => {
     expect(v.videoId).toBeUndefined();
   });
 
-  it("앨범이 다르면 review", () => {
-    const v = decide(track, [artVideo({ description: artDesc("Song", "Artist", "Other Album") })]);
+  it("앨범이 다르고 길이 차가 2초를 넘으면 review (2초 이하면 matched: match-alias.test.ts)", () => {
+    const v = decide(track, [artVideo({ durationSec: 203, description: artDesc("Song", "Artist", "Other Album") })]);
     expect(v.status).toBe("review");
   });
 
