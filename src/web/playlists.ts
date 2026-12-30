@@ -41,3 +41,11 @@ export function totalSongs(views: readonly PlaylistView[], selected: ReadonlySet
 export function estimateDays(songs: number): number {
   return songs <= 0 ? 0 : Math.ceil(songs / SONGS_PER_DAY);
 }
+
+/** 「옮기는 방법」 고르기: 바로 옮기기 / 가져온 목록 검사하기 / 먼저 10곡만 찾아보기 */
+export type MoveMethod = "run" | "import" | "preview";
+
+/** 뒤 두 방법은 목록을 정확히 1개 골랐을 때만 쓸 수 있다. 아니면 「바로 옮기기」로 되돌린다. */
+export function effectiveMethod(choice: MoveMethod, selectedCount: number): MoveMethod {
+  return choice !== "run" && selectedCount !== 1 ? "run" : choice;
+}

@@ -8,35 +8,14 @@ import { MAX_SEARCHES, emptyCounts, type StopReason } from "../transfer/types.ts
 import { toStopReason } from "../transfer/stop.ts";
 import type { MyPlaylist } from "../transfer/youtube.ts";
 import type { GoogleSession } from "./google.ts";
+import type { ImportDetail } from "./nav.ts";
 import { formatReset } from "./quota.ts";
 import type { SpotifyClient } from "./spotify-api.ts";
 import { getStore, makeEngineDeps } from "./transfer-env.ts";
 import { Diagnostics, NEEDS_GOOGLE, SHOWS_CODE, STOP_TEXT, YT_WATCH, artistLine, fmtDur, lockManager } from "./transfer-ui.tsx";
+import { BottomBar, Button, Check, Cover, Dialog, DialogActions, DialogText, NavRow, Notice, ProgressBar, Split, partsOfCounts } from "./ui.tsx";
 
 const HELP_URL = "https://support.google.com/youtubemusic/answer/14729358?hl=ko";
-
-/** 「가져온 목록 검사하기」 버튼 아래 접이식 안내 */
-export function ImportGuide() {
-  return (
-    <details>
-      <summary className="sum">「가져온 목록 검사하기」가 뭐예요?</summary>
-      <p className="small">
-        YouTube Music 앱의 「다른 앱에서 재생목록 이전」으로 Spotify 목록을 먼저 옮긴 다음(끝날 때까지 기다린 뒤) 이 버튼을 눌러요. 옮겨진 YouTube 플레이리스트를 읽어 원본과 비교하고, 빠졌거나 음원이 아닌 곡만 찾아서 같은 플레이리스트에 넣어요.
-      </p>
-      <ol className="small">
-        <li>YouTube Music 앱 → 프로필 → 설정 → 개인 정보 보호 및 데이터 → 「다른 앱에서 재생목록 이전」</li>
-        <li>Spotify 목록을 옮기고, 끝날 때까지 기다려요.</li>
-        <li>이 화면에서 「가져온 목록 검사하기」를 눌러요.</li>
-      </ol>
-      <p className="muted small">
-        이 방법은 이 사이트의 검색 한도를 거의 쓰지 않아요(검사는 검색을 쓰지 않고, 빠진 곡을 찾을 때만 써요). YouTube Music 유료 회원만 쓸 수 있다는 안내도 있어요.{" "}
-        <a href={HELP_URL} target="_blank" rel="noreferrer noopener">
-          YouTube Music 도움말
-        </a>
-      </p>
-    </details>
-  );
-}
 
 /** 오류 → 멈춘 이유와 짧은 코드(곡 정보가 없는 코드) */
 function reasonOf(e: unknown): { stop: StopReason; code?: string; resetAt?: number } {
@@ -94,7 +73,7 @@ const KINDS: Extra["kind"][] = ["not_audio", "official", "other_audio", "unavail
  * 곡에 배정되지 않고 목록에 남은 영상. 체크한 것만(기본은 모두 꺼짐) 한 번 더 확인한 뒤에 뺀다. `keep`은 곡에 배정된 영상이라 절대 지우지 않는다.
  * 빼는 것은 되돌릴 수 없다.
  */
-export function ExtrasPanel({ extras, keep, remove, missingLeft, reconnect }: { extras: Extra[]; keep: string[]; remove: Remover; missingLeft: boolean; reconnect: () => void }) {
+export function ExtrasPanel({ extras, keep, remove, missingLeft, reconnect, onRemoved }: { extras: Extra[]; keep: string[]; remove: Remover; missingLeft: boolean; reconnect: () => void; onRemoved?: (videoIds: string[]) => void }) {
   const [picked, setPicked] = useState<ReadonlySet<string>>(new Set());
   const [gone, setGone] = useState<ReadonlySet<string>>(new Set());
   const [confirming, setConfirming] = useState(false);
@@ -103,7 +82,8 @@ export function ExtrasPanel({ extras, keep, remove, missingLeft, reconnect }: { 
   const [needGoogle, setNeedGoogle] = useState(false);
   const shown = extras.filter((x) => !gone.has(x.videoId));
   const chosen = shown.filter((x) => picked.has(x.videoId));
-  if (extras.length === 0) return null;
+  // 다 빼서 0개가 돼도 「N개를 뺐어요」 안내가 남도록 안내가 있으면 그린다.
+  if (extras.length === 0 && !message) return null;
 
   const toggle = (id: string) => {
     setConfirming(false);
@@ -123,7 +103,10 @@ export function ExtrasPanel({ extras, keep, remove, missingLeft, reconnect }: { 
         chosen.map((x) => x.videoId),
         keep,
       );
-      if (r.removed.length > 0) setGone((cur) => new Set([...cur, ...r.removed]));
+      if (r.removed.length > 0) {
+        setGone((cur) => new Set([...cur, ...r.removed]));
+        onRemoved?.(r.removed);
+      }
       setMessage(r.message ?? `${r.removed.length}개를 뺐어요.`);
       setNeedGoogle(!!r.needGoogle);
     } catch {
@@ -135,23 +118,23 @@ export function ExtrasPanel({ extras, keep, remove, missingLeft, reconnect }: { 
   };
 
   return (
-    <details>
-      <summary className="sum">남는 영상 ({shown.length}개)</summary>
+    <div className="stack">
+      <h3 className="t-body-strong">남는 영상 ({shown.length}개)</h3>
       <p className="muted small">곡에 맞추지 못하고 목록에 남아 있는 영상이에요. 기본으로는 아무것도 고르지 않아요. 고른 영상만 이 YouTube 플레이리스트에서 빼요.</p>
-      {missingLeft && <p className="notice small">대신 넣을 음원을 못 찾은 곡이 있으면 빼기 전에 확인하세요.</p>}
+      {missingLeft && <Notice tone="warn">대신 넣을 음원을 못 찾은 곡이 있으면 빼기 전에 확인하세요.</Notice>}
       {shown.length === 0 && <p className="small">남는 영상이 없어요.</p>}
       {KINDS.map((kind) => {
         const list = shown.filter((x) => x.kind === kind);
         if (list.length === 0) return null;
         return (
-          <section key={kind} aria-label={KIND_TEXT[kind].title}>
-            <h4>
+          <section key={kind} aria-label={KIND_TEXT[kind].title} className="card">
+            <h4 className="t-body-strong">
               {KIND_TEXT[kind].title} ({list.length}개)
             </h4>
             <p className="muted small">{KIND_TEXT[kind].note}</p>
             {kind === "not_audio" && (
-              <button
-                className="btn"
+              <Button
+                small
                 disabled={busy}
                 onClick={() => {
                   setConfirming(false);
@@ -159,19 +142,18 @@ export function ExtrasPanel({ extras, keep, remove, missingLeft, reconnect }: { 
                 }}
               >
                 음원이 아닌 영상 모두 고르기
-              </button>
+              </Button>
             )}
-            <ul className="list">
+            <ul className="extras">
               {list.map((x) => (
-                <li key={x.videoId} className="plain">
-                  <label className="row">
-                    <input type="checkbox" checked={picked.has(x.videoId)} disabled={busy} onChange={() => toggle(x.videoId)} />
-                    <span className="grow wrap small">
+                <li key={x.videoId}>
+                  <label className="extra-row">
+                    <Check checked={picked.has(x.videoId)} disabled={busy} onChange={() => toggle(x.videoId)} />
+                    <span className="extra-text small">
                       <a href={`${YT_WATCH}${x.videoId}`} target="_blank" rel="noreferrer noopener">
                         {x.title ?? "영상 열기"}
                       </a>
                       <span className="muted">
-                        {" "}
                         {x.channelTitle ?? ""} {fmtDur(x.durationSec)}
                       </span>
                     </span>
@@ -182,37 +164,36 @@ export function ExtrasPanel({ extras, keep, remove, missingLeft, reconnect }: { 
           </section>
         );
       })}
-      {!confirming && (
-        <button className="btn danger" disabled={busy || chosen.length === 0} onClick={() => setConfirming(true)}>
-          고른 {chosen.length}개 빼기
-        </button>
-      )}
-      {confirming && (
-        <div className="summary" role="group" aria-label="빼기 확인">
+      <Button kind="danger" block disabled={busy || chosen.length === 0} onClick={() => setConfirming(true)}>
+        고른 {chosen.length}개 빼기
+      </Button>
+      <Dialog open={confirming} title={`영상 ${chosen.length}개를 뺄까요?`} onCancel={() => setConfirming(false)} busy={busy}>
+        <DialogText>
           <p>
-            고른 <strong>{chosen.length}개</strong>를 이 YouTube 플레이리스트에서 빼요. <strong>되돌릴 수 없어요.</strong> 1개를 뺄 때마다 하루 한도를 50단위 써요(하루 10,000단위를 이 사이트를 쓰는 모두가 나눠 써요).
+            고른 <strong>{chosen.length}개</strong>를 이 YouTube 플레이리스트에서 빼요. <strong>되돌릴 수 없어요.</strong>
           </p>
-          <div className="actions">
-            <button className="btn danger" disabled={busy} onClick={() => void doRemove()}>
-              {busy ? "빼는 중…" : "정말 빼기"}
-            </button>
-            <button className="btn" disabled={busy} onClick={() => setConfirming(false)}>
-              취소
-            </button>
-          </div>
-        </div>
-      )}
+          <p className="muted small">1개를 뺄 때마다 하루 한도를 50단위 써요(하루 10,000단위를 이 사이트를 쓰는 모두가 나눠 써요).</p>
+        </DialogText>
+        <DialogActions>
+          <Button data-cancel="" block disabled={busy} onClick={() => setConfirming(false)}>
+            취소
+          </Button>
+          <Button kind="danger" block disabled={busy} onClick={() => void doRemove()}>
+            {busy ? "빼는 중…" : "정말 빼기"}
+          </Button>
+        </DialogActions>
+      </Dialog>
       {message && (
-        <p className="notice small" role="status">
+        <Notice tone="info" role="status">
           {message}
-        </p>
+        </Notice>
       )}
       {needGoogle && (
-        <button className="btn primary" onClick={reconnect}>
+        <Button kind="primary" block onClick={reconnect}>
           Google 다시 연결
-        </button>
+        </Button>
       )}
-    </details>
+    </div>
   );
 }
 
@@ -228,20 +209,27 @@ interface Props {
   spotifyLogin: () => void;
   /** 확인을 마쳤다: 검사한 Spotify 목록과 YouTube 플레이리스트로 이어 넣기를 시작한다 */
   onStart: (playlistId: string, ytPlaylistId: string) => void;
-  onClose: () => void;
+  /** 주소 기록에 있는 자세히 메뉴 */
+  detail: ImportDetail | undefined;
+  /** 휴대폰의 자세히 화면(오른쪽 칸만 보인다) */
+  phoneDetail: boolean;
+  onSelect: (d: ImportDetail) => void;
 }
 
 /** 내 YouTube 플레이리스트 고르기 → 검사(읽기만) → 결과 → 빠진 곡 넣기 확인 */
-export function ImportCheck({ client, google, playlistId, playlistName, jobs, reconnect, spotifyLogin, onStart, onClose }: Props) {
+export function ImportCheck({ client, google, playlistId, playlistName, jobs, reconnect, spotifyLogin, onStart, detail, phoneDetail, onSelect }: Props) {
   const [lists, setLists] = useState<MyPlaylist[]>();
   const [picked, setPicked] = useState<string>();
   const [loading, setLoading] = useState(false);
   const [problem, setProblem] = useState<{ text: string; stop: StopReason }>();
-  const [step, setStep] = useState<"pick" | "inspecting" | "result" | "confirm">("pick");
+  const [step, setStep] = useState<"pick" | "inspecting" | "result">("pick");
+  const [confirming, setConfirming] = useState(false);
+  /** 이번 검사 뒤에 뺀 영상 수(검사 결과가 더 이상 「아무것도 바꾸지 않은」 것이 아니다) */
+  const [removedCount, setRemovedCount] = useState(0);
   const [insp, setInsp] = useState<ImportInspection>();
   /** 검사한 YouTube 플레이리스트와 몇 번째 검사인지(확인·실행·빼기는 지금 고른 것이 아니라 검사한 것을 쓴다) */
   const [inspected, setInspected] = useState<{ ytPlaylistId: string; no: number }>();
-  // 화면이 닫히거나(다른 Spotify 목록을 골라 새로 시작할 때 포함) 사라진 뒤에는 늦게 온 결과를 반영하지 않는다.
+  // 화면이 사라진 뒤(다른 Spotify 목록을 골라 새로 시작할 때 포함)에는 늦게 온 결과를 반영하지 않는다.
   const alive = useRef(true);
   useEffect(() => {
     alive.current = true;
@@ -273,9 +261,7 @@ export function ImportCheck({ client, google, playlistId, playlistName, jobs, re
       setPicked((cur) => (cur && sorted.some((p) => p.id === cur) ? cur : mine.find(same)?.id));
     } catch (e) {
       if (!alive.current) return;
-      const r = reasonOf(e);
-      const code = SHOWS_CODE.has(r.stop) && r.code ? ` (오류 코드: ${r.code})` : "";
-      setProblem({ text: `${retryStopText(r.stop, resetText())}${code}`, stop: r.stop });
+      fail(e);
     } finally {
       if (alive.current) setLoading(false);
     }
@@ -291,6 +277,7 @@ export function ImportCheck({ client, google, playlistId, playlistName, jobs, re
     setStep("inspecting");
     setProblem(undefined);
     setInsp(undefined);
+    setRemovedCount(0);
     setInspected((cur) => (cur ? { ...cur, ytPlaylistId: "" } : cur));
     try {
       const out = await inspectImported(makeEngineDeps({ client, google, store }), { playlistId, ytPlaylistId: picked });
@@ -309,133 +296,221 @@ export function ImportCheck({ client, google, playlistId, playlistName, jobs, re
   const ytTitle = lists?.find((p) => p.id === inspectedId)?.title ?? "";
   const missing = insp?.counts.missing ?? 0;
   const otherJob = jobs.some((j) => j.playlistId === playlistId && j.ytPlaylistId !== inspectedId);
+  const sameName = (p: MyPlaylist) => p.title.trim() === playlistName.trim();
 
-  return (
-    <section className="summary" aria-label="가져온 목록 검사">
-      <h3>가져온 목록 검사</h3>
-      <p className="muted small">Spotify 「{playlistName}」과 비교할 YouTube 플레이리스트를 골라 주세요. 검사는 읽기만 하고 검색 한도를 쓰지 않아요.</p>
+  const againButton = (
+    <Button
+      block
+      onClick={() => {
+        setInsp(undefined); // 옛 검사 결과는 쓰지 않는다
+        setStep("pick");
+      }}
+    >
+      다시 고르기
+    </Button>
+  );
 
-      {problem && (
-        <div>
-          <p className="error" role="alert">
-            {problem.text}
-          </p>
-          {NEEDS_GOOGLE.has(problem.stop) && (
-            <button className="btn primary" onClick={reconnect}>
+  /* ---- 고르는 단계 ---- */
+  if (step !== "result" || !insp) {
+    const guide = (
+      <div className="card">
+        <strong className="t-body-strong">YouTube Music 앱에서 먼저 옮겨 주세요</strong>
+        <ol className="steps small">
+          <li>
+            <span className="step-no">1</span>
+            <span>YouTube Music 앱 → 프로필 → 설정 → 개인 정보 보호 및 데이터 → 「다른 앱에서 재생목록 이전」을 눌러요.</span>
+          </li>
+          <li>
+            <span className="step-no">2</span>
+            <span>Spotify 목록을 옮기고, 끝날 때까지 기다려요.</span>
+          </li>
+          <li>
+            <span className="step-no">3</span>
+            <span>옮겨진 목록을 골라 「검사하기」를 눌러요. 옮겨 온 YouTube 플레이리스트를 읽어 원본과 비교하고, 빠졌거나 음원이 아닌 곡만 찾아서 같은 플레이리스트에 넣어요.</span>
+          </li>
+        </ol>
+        <p className="muted small">
+          이 방법은 이 사이트의 검색 한도를 거의 쓰지 않아요(검사는 검색을 쓰지 않고, 빠진 곡을 찾을 때만 써요). YouTube Music 유료 회원만 쓸 수 있다는 안내도 있어요.{" "}
+          <a href={HELP_URL} target="_blank" rel="noreferrer noopener">
+            YouTube Music 도움말
+          </a>
+        </p>
+      </div>
+    );
+    const choose = (
+      <>
+        <p className="muted small">Spotify 「{playlistName}」과 비교할 YouTube 플레이리스트를 골라 주세요. 검사는 읽기만 하고 검색 한도를 쓰지 않아요.</p>
+        {problem && (
+          <div className="stack">
+            <Notice tone="danger" role="alert">
+              {problem.text}
+            </Notice>
+            {NEEDS_GOOGLE.has(problem.stop) && (
+              <Button kind="primary" block onClick={reconnect}>
+                Google 다시 연결
+              </Button>
+            )}
+            {problem.stop === "spotify-auth" && (
+              <Button kind="primary" block onClick={spotifyLogin}>
+                Spotify로 다시 로그인
+              </Button>
+            )}
+          </div>
+        )}
+        <h2 className="t-heading">내 YouTube 플레이리스트</h2>
+        {loading && <p aria-busy="true">내 YouTube 플레이리스트를 읽는 중이에요…</p>}
+        {lists && lists.length === 0 && <p>내 YouTube 플레이리스트가 없어요. YouTube Music 앱에서 먼저 옮긴 뒤 「다시 읽기」를 눌러 주세요.</p>}
+        {lists && lists.length > 0 && (
+          <div className="choices" role="radiogroup" aria-label="내 YouTube 플레이리스트">
+            {lists.map((p) => (
+              <label key={p.id} className={`choice${picked === p.id ? " selected" : ""}`}>
+                <Check type="radio" name="yt-playlist" checked={picked === p.id} disabled={step === "inspecting"} onChange={() => setPicked(p.id)} />
+                <span className="choice-text">
+                  <span className="name">{p.title || "이름 없는 플레이리스트"}</span>
+                  <span className="muted small">
+                    {p.count === undefined ? "곡 수를 몰라요" : `${p.count}곡`}
+                    {sameName(p) ? " · Spotify 목록과 이름이 같아요" : ""}
+                  </span>
+                </span>
+              </label>
+            ))}
+          </div>
+        )}
+        <BottomBar>
+          <Button kind="primary" block disabled={!picked || step === "inspecting"} onClick={() => void inspect()}>
+            {step === "inspecting" ? "검사하는 중…" : "검사하기"}
+          </Button>
+          <Button block disabled={loading || step === "inspecting"} onClick={() => void load()}>
+            다시 읽기
+          </Button>
+        </BottomBar>
+      </>
+    );
+    return <Split active="all" a={guide} b={choose} layout="side-left" />;
+  }
+
+  /* ---- 검사 결과 ---- */
+  const c = insp.counts;
+  const total = insp.tracks.length;
+  const sel: ImportDetail = detail ?? (missing > 0 ? "import-missing" : "import-extras");
+  const actionLabel = missing > 0 ? `빠진 ${missing}곡 찾아서 넣기` : "확인 필요한 곡 보기";
+  const canStart = !insp.stop && (missing > 0 || c.review > 0);
+  const buttons = (
+    <>
+      {canStart && (
+        <Button kind="primary" block onClick={() => setConfirming(true)}>
+          {actionLabel}
+        </Button>
+      )}
+      {againButton}
+    </>
+  );
+  const extrasCount = insp.extras.length;
+
+  const left = (
+    <>
+      <div className="hero">
+        <Cover id={playlistId} size="lg" />
+        <div className="hero-text">
+          <span className="t-body-strong">{playlistName}</span>
+          <span className="t-number">{c.matched}곡</span>
+          <span className="muted small">{total}곡 중에 맞는 음원이에요</span>
+        </div>
+      </div>
+      {insp.stop ? (
+        <div className="stack">
+          <Notice tone="danger" role="alert">
+            {retryStopText(insp.stop, resetText())}
+            {SHOWS_CODE.has(insp.stop) && insp.stats.lastError && <span className="small"> 오류 코드: {insp.stats.lastError}</span>}
+          </Notice>
+          {NEEDS_GOOGLE.has(insp.stop) && (
+            <Button kind="primary" block onClick={reconnect}>
               Google 다시 연결
-            </button>
+            </Button>
           )}
-          {problem.stop === "spotify-auth" && (
-            <button className="btn primary" onClick={spotifyLogin}>
+          {insp.stop === "spotify-auth" && (
+            <Button kind="primary" block onClick={spotifyLogin}>
               Spotify로 다시 로그인
-            </button>
+            </Button>
           )}
         </div>
-      )}
-
-      {(step === "pick" || step === "inspecting") && (
-        <>
-          {loading && <p aria-busy="true">내 YouTube 플레이리스트를 읽는 중이에요…</p>}
-          {lists && lists.length === 0 && <p>내 YouTube 플레이리스트가 없어요. YouTube Music 앱에서 먼저 옮긴 뒤 「다시 읽기」를 눌러 주세요.</p>}
-          {lists && lists.length > 0 && (
-            <fieldset>
-              <legend className="small">내 YouTube 플레이리스트</legend>
-              <ul className="list">
-                {lists.map((p) => (
-                  <li key={p.id} className="plain">
-                    <label className="row">
-                      <input type="radio" name="yt-playlist" checked={picked === p.id} disabled={step === "inspecting"} onChange={() => setPicked(p.id)} />
-                      <span className="grow wrap">
-                        <span className="name">{p.title || "이름 없는 플레이리스트"}</span>
-                        <span className="muted small">{p.count === undefined ? "곡 수를 몰라요" : `${p.count}곡`}</span>
-                      </span>
-                    </label>
-                  </li>
-                ))}
-              </ul>
-            </fieldset>
+      ) : (
+        <section aria-label="검사 결과" className="stack">
+          <ProgressBar parts={partsOfCounts({ added: c.matched, review: c.review, not_found: c.missing, duplicate: c.duplicate }, total)} total={total} label="검사 결과" addedLabel="맞는 음원" legend={false} />
+          <Notice tone="info">{removedCount > 0 ? `영상 ${removedCount}개를 뺐어요.` : "아직 아무것도 바꾸지 않았어요."}</Notice>
+          {(c.review > 0 || c.duplicate > 0) && (
+            <ul className="statlist">
+              {c.review > 0 && (
+                <li>
+                  <span>확인 필요</span>
+                  <strong>{c.review}곡</strong>
+                </li>
+              )}
+              {c.duplicate > 0 && (
+                <li>
+                  <span>중복</span>
+                  <strong>{c.duplicate}곡</strong>
+                </li>
+              )}
+            </ul>
           )}
-          <div className="actions">
-            <button className="btn primary" disabled={!picked || step === "inspecting"} onClick={() => void inspect()}>
-              {step === "inspecting" ? "검사하는 중…" : "검사하기"}
-            </button>
-            <button className="btn" disabled={loading || step === "inspecting"} onClick={() => void load()}>
-              다시 읽기
-            </button>
-            <button className="btn" disabled={step === "inspecting"} onClick={onClose}>
-              닫기
-            </button>
-          </div>
-        </>
-      )}
-
-      {step === "result" && insp && (
-        <>
-          {insp.stop ? (
-            <div>
-              <p role="alert">{retryStopText(insp.stop, resetText())}</p>
-              {SHOWS_CODE.has(insp.stop) && insp.stats.lastError && <p className="muted small">오류 코드: {insp.stats.lastError}</p>}
-              {NEEDS_GOOGLE.has(insp.stop) && (
-                <button className="btn primary" onClick={reconnect}>
-                  Google 다시 연결
-                </button>
-              )}
-              {insp.stop === "spotify-auth" && (
-                <button className="btn primary" onClick={spotifyLogin}>
-                  Spotify로 다시 로그인
-                </button>
-              )}
+          {(missing > 0 || extrasCount > 0) && (
+            <div className="card card-flush menu">
+              {missing > 0 && <NavRow label="빠지거나 음원이 아닌 곡" value={`${missing}곡`} current={sel === "import-missing"} onClick={() => onSelect("import-missing")} />}
+              {extrasCount > 0 && <NavRow label="남는 영상" value={`${extrasCount}개`} current={sel === "import-extras"} onClick={() => onSelect("import-extras")} />}
             </div>
-          ) : (
-            <section aria-label="검사 결과">
-              <h4>검사 결과 (아직 아무것도 바꾸지 않았어요)</h4>
-              <ul className="stats">
-                <li>맞는 음원 {insp.counts.matched}곡</li>
-                <li>확인 필요 {insp.counts.review}곡</li>
-                <li>빠지거나 음원이 아닌 곡 {insp.counts.missing}곡</li>
-                {insp.counts.duplicate > 0 && <li>중복 {insp.counts.duplicate}곡</li>}
-              </ul>
-              {insp.missing.length > 0 && (
-                <details>
-                  <summary className="sum">빠진 곡 ({insp.missing.length}곡)</summary>
-                  <ul className="list">
-                    {insp.missing.map((t) => (
-                      <li key={t.id} className="plain small wrap">
-                        {t.title} <span className="muted">{artistLine(t.artists)}</span>
-                      </li>
-                    ))}
-                  </ul>
-                </details>
-              )}
-              <ExtrasPanel key={`${inspectedId}-${inspected?.no ?? 0}`} extras={insp.extras} keep={insp.usedIds} remove={makeRemover({ client, google, ytPlaylistId: inspectedId, channelId: insp.channelId })} missingLeft={missing > 0} reconnect={reconnect} />
-              {missing === 0 && insp.counts.review === 0 && <p>모두 맞는 음원이에요.</p>}
-              <Diagnostics counts={{ ...emptyCounts(), matched: insp.counts.matched, review: insp.counts.review, not_found: insp.counts.missing, duplicate: insp.counts.duplicate }} stats={insp.stats} />
-            </section>
           )}
-          <div className="actions">
-            {!insp.stop && (missing > 0 || insp.counts.review > 0) && (
-              <button className="btn primary" onClick={() => setStep("confirm")}>
-                {missing > 0 ? "빠진 곡 찾아서 넣기" : "확인 필요한 곡 보기"}
-              </button>
-            )}
-            <button
-              className="btn"
-              onClick={() => {
-                setInsp(undefined); // 옛 검사 결과는 쓰지 않는다
-                setStep("pick");
+          {missing === 0 && c.review === 0 && <p>모두 맞는 음원이에요.</p>}
+          <Diagnostics counts={{ ...emptyCounts(), matched: c.matched, review: c.review, not_found: c.missing, duplicate: c.duplicate }} stats={insp.stats} />
+        </section>
+      )}
+      <BottomBar>{buttons}</BottomBar>
+    </>
+  );
+
+  const right = (
+    <>
+      {!insp.stop && (
+        <>
+          <div className="panel" hidden={sel !== "import-missing"}>
+            <div className="stack">
+              <h2 className="t-heading wide-only">빠지거나 음원이 아닌 곡 {missing}곡</h2>
+              <p className="muted small">YouTube 플레이리스트에 없거나, 음원이 아닌 영상으로 들어간 곡이에요. 다음 단계에서 음원을 찾아 넣어요.</p>
+              <div className="card card-flush">
+                <ul className="songs">
+                  {insp.missing.map((t) => (
+                    <li key={t.id} className="song small wrap">
+                      {t.title} <span className="muted">{artistLine(t.artists)}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            </div>
+          </div>
+          <div className="panel" hidden={sel !== "import-extras"}>
+            <ExtrasPanel
+              key={`${inspectedId}-${inspected?.no ?? 0}`}
+              extras={insp.extras}
+              keep={insp.usedIds}
+              remove={makeRemover({ client, google, ytPlaylistId: inspectedId, channelId: insp.channelId })}
+              missingLeft={missing > 0}
+              reconnect={reconnect}
+              onRemoved={(ids) => {
+                setRemovedCount((n) => n + ids.length);
+                setInsp((cur) => (cur ? { ...cur, extras: cur.extras.filter((e) => !ids.includes(e.videoId)) } : cur));
               }}
-            >
-              다시 고르기
-            </button>
-            <button className="btn" onClick={onClose}>
-              닫기
-            </button>
+            />
           </div>
         </>
       )}
+    </>
+  );
 
-      {step === "confirm" && insp && (
-        <div role="group" aria-label="빠진 곡 넣기 확인">
+  return (
+    <>
+      <Split active={insp.stop ? "all" : phoneDetail ? "b" : "a"} a={left} b={right} layout="side-left" />
+      <Dialog open={confirming} title={missing > 0 ? `빠진 ${missing}곡을 넣을까요?` : "확인 필요한 곡을 볼까요?"} onCancel={() => setConfirming(false)}>
+        <DialogText>
           <p>
             내 YouTube 플레이리스트 <strong>「{ytTitle}」</strong>에 최대 <strong>{missing}곡</strong>을 넣어요. 새 플레이리스트는 만들지 않아요.
           </p>
@@ -445,17 +520,25 @@ export function ImportCheck({ client, google, playlistId, playlistName, jobs, re
               : "검색은 하지 않아요. 확인이 필요한 곡을 화면에 보여 드려요."}{" "}
             음원 영상만 넣고, 목록에 이미 있는 영상은 빼지 않아요. 옮기는 동안 이 화면을 켜 두세요.
           </p>
-          {otherJob && <p className="notice small">이 Spotify 목록에 하던 다른 작업이 저장돼 있어요. 시작하면 그 기록은 지우고 새로 시작해요(이미 만든 플레이리스트는 그대로 남아요).</p>}
-          <div className="actions">
-            <button className="btn primary" disabled={!inspectedId} onClick={() => inspectedId && onStart(playlistId, inspectedId)}>
-              확인하고 시작
-            </button>
-            <button className="btn" onClick={() => setStep("result")}>
-              취소
-            </button>
-          </div>
-        </div>
-      )}
-    </section>
+          {otherJob && <Notice tone="warn">이 Spotify 목록에 하던 다른 작업이 저장돼 있어요. 시작하면 그 기록은 지우고 새로 시작해요(이미 만든 플레이리스트는 그대로 남아요).</Notice>}
+        </DialogText>
+        <DialogActions>
+          <Button data-cancel="" block onClick={() => setConfirming(false)}>
+            취소
+          </Button>
+          <Button
+            kind="primary"
+            block
+            disabled={!inspectedId}
+            onClick={() => {
+              setConfirming(false);
+              if (inspectedId) onStart(playlistId, inspectedId);
+            }}
+          >
+            확인하고 시작
+          </Button>
+        </DialogActions>
+      </Dialog>
+    </>
   );
 }

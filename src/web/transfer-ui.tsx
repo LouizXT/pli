@@ -2,10 +2,14 @@ import { useState } from "react";
 import { buildDiagnostics } from "../transfer/diagnostics.ts";
 import type { LockManagerLike } from "../transfer/locks.ts";
 import type { emptyCounts, StopReason } from "../transfer/types.ts";
+import { Button } from "./ui.tsx";
 
-// 옮기기 화면(Transfer.tsx)과 가져온 목록 검사 화면(ImportCheck.tsx)이 함께 쓰는 문구와 작은 조각.
+// 옮기기·결과·가져온 목록 검사 화면이 함께 쓰는 문구와 작은 조각.
 
 export const YT_WATCH = "https://www.youtube.com/watch?v=";
+export const MUSIC_SEARCH = "https://music.youtube.com/search?q=";
+export const YT_TERMS = "https://www.youtube.com/t/terms";
+export const NOT_FOUND_NOTE = "앱이 찾지 못한 곡이에요. 유튜브 뮤직에는 있을 수 있어요. 뮤직비디오나 다른 영상으로 대신하지 않아요.";
 
 export const STOP_TEXT: Record<StopReason, (resetText: string) => string> = {
   finished: () => "",
@@ -23,6 +27,32 @@ export const STOP_TEXT: Record<StopReason, (resetText: string) => string> = {
   "spotify-auth": () => "Spotify 로그인이 풀렸어요. 다시 로그인한 뒤 「이어서 옮기기」를 눌러 주세요.",
   error: () => "예상하지 못한 문제로 멈췄어요. 잠시 뒤 다시 해 주세요.",
 };
+/** 멈춤 화면의 제목. 설명은 STOP_TEXT를 그대로 쓴다. */
+export const STOP_TITLE: Record<StopReason, string> = {
+  finished: "",
+  paused: "멈췄어요",
+  quota: "오늘 YouTube 한도를 다 썼어요",
+  "search-limit": "오늘 찾기 한도를 다 썼어요",
+  auth: "Google 연결이 풀렸어요",
+  "account-changed": "다른 Google 계정이에요",
+  "no-channel": "YouTube 채널이 없어요",
+  "not-owner": "옮길 수 없는 플레이리스트예요",
+  "target-missing": "고른 YouTube 플레이리스트가 없어요",
+  network: "잠시 연결이 끊겼어요",
+  "api-disabled": "YouTube Data API가 꺼져 있어요",
+  permission: "YouTube 권한이 부족해요",
+  "spotify-auth": "Spotify 로그인이 풀렸어요",
+  error: "예상하지 못한 문제로 멈췄어요",
+};
+/** 제목과 같은 뜻을 되풀이하는 설명의 첫 문장을 뺀다(남는 게 없으면 STOP_TEXT 그대로). STOP_TEXT 자체는 다른 곳에서 그대로 쓴다. */
+const FIRST_SENTENCE_IS_TITLE: ReadonlySet<StopReason> = new Set(["paused", "quota", "search-limit", "auth", "account-changed", "no-channel", "target-missing", "api-disabled", "permission", "spotify-auth", "error"]);
+export function stopBody(stop: StopReason, resetText: string): string {
+  const full = STOP_TEXT[stop](resetText);
+  if (!FIRST_SENTENCE_IS_TITLE.has(stop)) return full;
+  const i = full.indexOf(". ");
+  const rest = i < 0 ? "" : full.slice(i + 2).trim();
+  return rest || full;
+}
 export const NEEDS_GOOGLE: ReadonlySet<StopReason> = new Set(["auth", "account-changed", "permission"]);
 /** 오류 코드를 같이 보여 줄 멈춤(곡 정보·토큰이 없는 짧은 코드) */
 export const SHOWS_CODE: ReadonlySet<StopReason> = new Set(["network", "error", "api-disabled", "permission", "spotify-auth", "auth"]);
@@ -44,10 +74,10 @@ export function Diagnostics({ counts, stats }: { counts: ReturnType<typeof empty
     }
   };
   return (
-    <div>
-      <button className="btn" onClick={() => void copy()}>
+    <div className="diag">
+      <Button small onClick={() => void copy()}>
         진단 정보 복사
-      </button>
+      </Button>
       <span className="muted small" role="status">
         {state === "ok" && " 복사했어요. 곡 정보는 들어 있지 않아요."}
         {state === "fail" && " 복사하지 못했어요."}

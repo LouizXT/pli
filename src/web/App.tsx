@@ -1,14 +1,23 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { isInAppBrowser } from "./browser.ts";
+import { ConnectScreen } from "./ConnectScreen.tsx";
 import { GOOGLE_CLIENT_ID, SPOTIFY_CLIENT_ID, spotifyRedirectUri } from "./config.ts";
 import { createGoogleSession, loadGoogleScript, type GoogleFailure, type GoogleSession } from "./google.ts";
-import { estimateDays, sanitizeSelection, toViews, totalSongs, SONGS_PER_DAY, type PlaylistView } from "./playlists.ts";
-import { formatReset } from "./quota.ts";
+import { ImportCheck } from "./ImportCheck.tsx";
+import { isImportDetail, isResultDetail, screenBar, type ImportDetail, type ResultDetail } from "./nav.ts";
+import { PickScreen, type Load } from "./PickScreen.tsx";
+import { estimateDays, sanitizeSelection, toViews, totalSongs } from "./playlists.ts";
+import { PreviewScreen } from "./PreviewScreen.tsx";
+import { ResultScreen } from "./ResultScreen.tsx";
+import { RunScreen, StoppedScreen } from "./RunScreen.tsx";
+import { SettingsScreen } from "./SettingsScreen.tsx";
 import { SpotifyAuthError, createSpotifyClient, fetchAllPlaylists, fetchMe } from "./spotify-api.ts";
 import { SpotifyRetryError, beginSpotifyLogin, type AuthDeps } from "./spotify-auth.ts";
 import { clearTokens, loadTokens, wipeAll } from "./store.ts";
-import { Transfer } from "./Transfer.tsx";
 import { clearTransferData } from "./transfer-env.ts";
+import { Notice, TopBar } from "./ui.tsx";
+import { useNav, type Nav } from "./use-nav.ts";
+import { useTransfer } from "./use-transfer.ts";
 
 const BASE = import.meta.env.BASE_URL;
 
@@ -22,21 +31,8 @@ const GOOGLE_MESSAGES: Record<GoogleFailure, string> = {
   error: "Google 연결에 실패했어요. 다시 해 주세요.",
 };
 
-type Load =
-  | { kind: "idle" }
-  | { kind: "loading" }
-  | { kind: "error"; message: string }
-  | { kind: "ready"; views: PlaylistView[]; myName?: string };
-
-/** 줄 오른쪽 끝의 짧은 링크. 눈에는 "열기", 읽어 주는 이름에는 플레이리스트 이름을 넣는다. */
-function OpenLink({ view }: { view: PlaylistView }) {
-  if (!view.url) return null;
-  return (
-    <a className="open" href={view.url} target="_blank" rel="noreferrer noopener" aria-label={`${view.name} — Spotify에서 열기`}>
-      열기
-    </a>
-  );
-}
+/** 700px 이상이면 두 칸이다. 메뉴를 누를 때 기록을 쌓을지(휴대폰) 바꿀지(두 칸) 정하는 데만 쓰고, 그리는 화면은 CSS가 나눈다. */
+const isWide = () => typeof matchMedia === "function" && matchMedia("(min-width: 700px)").matches;
 
 export function App() {
   const deps = useMemo<AuthDeps>(
@@ -54,22 +50,67 @@ export function App() {
   const [loggedIn, setLoggedIn] = useState(() => !!loadTokens(sessionStorage));
   const [load, setLoad] = useState<Load>({ kind: "idle" });
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
-  const [notice, setNotice] = useState<string>();
+  /** 안내는 그 안내를 붙인 화면에서만 보인다(다른 화면으로 가면 사라진다). */
+  const [notice, setNotice] = useState<{ text: string; screen: string }>();
   const [busy, setBusy] = useState(false);
+
+  // ---- 화면 이동과 옮기기 ----
+  const navRef = useRef<Nav | undefined>(undefined);
+  const [google, setGoogle] = useState<GoogleSession>();
+  const [googleOn, setGoogleOn] = useState(false);
+
+  const views = load.kind === "ready" ? load.views : [];
+  const transfer = useTransfer({
+    client,
+    google,
+    loggedIn,
+    views,
+    selected,
+    onRunStart: () => navRef.current?.push({ screen: "run" }),
+    onRunEnd: (outcome) => {
+      navRef.current?.replace({ screen: outcome === "result" ? "result" : outcome === "stopped" ? "stopped" : "playlists" });
+      setGoogleOn(google?.connected() ?? false); // 옮기는 동안 토큰이 만료됐을 수 있으니 연결 상태를 바로 맞춘다
+    },
+    onPreviewStart: () => navRef.current?.push({ screen: "preview" }),
+  });
+  const nav = useNav({
+    running: transfer.running,
+    loggedIn,
+    selectedCount: transfer.selectedIds.length,
+    hasPreview: !!transfer.preview || transfer.previewing,
+    hasResults: transfer.results.length > 0,
+    hasStopped: !!transfer.stopped,
+    canImport: !!google,
+  });
+  navRef.current = nav;
+  const { screen, detail } = nav.current;
+  const say = (text: string, onScreen: string) => setNotice({ text, screen: onScreen });
+
+  // 화면이 바뀌면 맨 위로 가고 새 화면의 제목으로 포커스를 옮긴다(첫 로드는 제외).
+  const firstScreen = useRef(true);
+  useEffect(() => {
+    if (firstScreen.current) {
+      firstScreen.current = false;
+      return;
+    }
+    window.scrollTo(0, 0);
+    (document.querySelector<HTMLElement>("[data-title-focus]") ?? document.querySelector<HTMLElement>("[data-title-fallback]"))?.focus({ preventScroll: true });
+    setNotice((n) => (n && n.screen !== screen ? undefined : n));
+  }, [screen]);
 
   // ---- Spotify ----
   const reload = useCallback(async () => {
     setLoad({ kind: "loading" });
     try {
       const me = await fetchMe(client);
-      const views = toViews(await fetchAllPlaylists(client), me.id);
-      setLoad({ kind: "ready", views, ...(me.displayName ? { myName: me.displayName } : {}) });
-      setSelected((s) => sanitizeSelection(s, views));
+      const list = toViews(await fetchAllPlaylists(client), me.id);
+      setLoad({ kind: "ready", views: list, ...(me.displayName ? { myName: me.displayName } : {}) });
+      setSelected((s) => sanitizeSelection(s, list));
     } catch (e) {
       if (e instanceof SpotifyAuthError) {
         setLoggedIn(false);
         setLoad({ kind: "idle" });
-        setNotice("Spotify 로그인이 풀렸어요. 다시 로그인해 주세요.");
+        setNotice({ text: "Spotify 로그인이 풀렸어요. 다시 로그인해 주세요.", screen: "connect" });
       } else if (e instanceof SpotifyRetryError) {
         setLoad({ kind: "error", message: "일시적인 문제로 Spotify에 연결하지 못했어요. 로그인은 그대로예요. 잠시 뒤 다시 시도해 주세요." });
       } else {
@@ -88,15 +129,13 @@ export function App() {
       location.assign(await beginSpotifyLogin(deps));
     } catch {
       setBusy(false);
-      setNotice("로그인을 시작하지 못했어요.");
+      say("로그인을 시작하지 못했어요.", screen);
     }
   };
 
   // ---- Google ----
   const inApp = useMemo(() => isInAppBrowser(navigator.userAgent), []);
-  const [google, setGoogle] = useState<GoogleSession>();
   const [googleLoad, setGoogleLoad] = useState<"loading" | "ready" | "failed">("loading");
-  const [googleOn, setGoogleOn] = useState(false);
   const [googleMsg, setGoogleMsg] = useState<string>();
   const googleStarted = useRef(false);
 
@@ -122,6 +161,11 @@ export function App() {
     return () => clearInterval(t);
   }, [google]);
 
+  // 두 연결이 모두 끝나면 연결 화면에서 플레이리스트 화면으로 바꾼다(기록을 쌓지 않는다).
+  useEffect(() => {
+    if (loggedIn && googleOn && navRef.current?.current.screen === "connect") navRef.current.replace({ screen: "playlists" });
+  }, [loggedIn, googleOn]);
+
   const googleConnect = () => {
     if (!google) return;
     setGoogleMsg(undefined);
@@ -133,11 +177,15 @@ export function App() {
     });
   };
 
-  const googleDisconnect = async () => {
-    if (!google) return;
+  const disconnectGoogle = async (): Promise<boolean> => {
+    if (!google) return true;
     const ok = await google.disconnect();
     setGoogleOn(false);
-    setNotice(ok ? "Google 연결을 해제했어요." : "연결은 끊었지만 Google에서 권한 철회를 확인하지 못했어요. Google 계정의 권한 관리에서 직접 지울 수 있어요.");
+    return ok;
+  };
+  const googleDisconnect = async () => {
+    const ok = await disconnectGoogle();
+    say(ok ? "Google 연결을 해제했어요." : "연결은 끊었지만 Google에서 권한 철회를 확인하지 못했어요. Google 계정의 권한 관리에서 직접 지울 수 있어요.", "settings");
   };
 
   // ---- 설정 ----
@@ -146,23 +194,24 @@ export function App() {
     setLoggedIn(false);
     setLoad({ kind: "idle" });
     setSelected(new Set());
-    setNotice("Spotify에서 로그아웃했어요.");
+    transfer.reset(); // 예전엔 로그아웃하면 옮기기 화면이 사라져 저절로 비워졌다
+    say("Spotify에서 로그아웃했어요.", "connect");
+    nav.replace({ screen: "connect" });
   };
 
-  const [confirmWipe, setConfirmWipe] = useState(false);
   const wipe = async () => {
-    await googleDisconnect();
+    await disconnectGoogle();
     wipeAll(sessionStorage, localStorage);
     await clearTransferData().catch(() => undefined);
     setLoggedIn(false);
     setLoad({ kind: "idle" });
     setSelected(new Set());
-    setConfirmWipe(false);
-    setNotice("이 기기에 저장된 데이터를 모두 지웠어요.");
+    transfer.reset();
+    say("이 기기에 저장된 데이터를 모두 지웠어요.", "connect");
+    nav.replace({ screen: "connect" });
   };
 
   // ---- 선택 ----
-  const views = load.kind === "ready" ? load.views : [];
   const toggle = (id: string) =>
     setSelected((s) => {
       const n = new Set(s);
@@ -172,173 +221,157 @@ export function App() {
     });
   const { songs, unknown } = totalSongs(views, selected);
   const days = estimateDays(songs);
-  const mine = views.filter((v) => v.selectable);
-  const others = views.filter((v) => !v.selectable);
+
+  // ---- 화면 ----
+  const selectResult = (d: ResultDetail) => (isWide() ? nav.replace({ screen: "result", detail: d }) : nav.push({ screen: "detail", detail: d }));
+  const selectImport = (d: ImportDetail) => (isWide() ? nav.replace({ screen: "import", detail: d }) : nav.push({ screen: "detail", detail: d }));
+
+  const importId = transfer.selectedIds[0];
+  const resultDetail: ResultDetail | undefined = detail && isResultDetail(detail) ? detail : undefined;
+  const importDetail: ImportDetail | undefined = detail && isImportDetail(detail) ? detail : undefined;
+  const showResult = screen === "result" || (screen === "detail" && !!resultDetail);
+  const showImport = (screen === "import" || (screen === "detail" && !!importDetail)) && !!importId && !!google;
+
+  const bar = screenBar(screen, detail, {
+    review: transfer.results.reduce((n, r) => n + r.counts.review, 0),
+    notFound: transfer.results.reduce((n, r) => n + r.counts.not_found, 0),
+    tracks: transfer.results.reduce((n, r) => n + r.tracks.length, 0),
+  });
+  const showMessage = !!transfer.message && screen !== "connect" && screen !== "settings" && screen !== "run";
+  const privacyHref = `${BASE}privacy`;
 
   return (
-    <main className="page">
-      <header>
-        <h1>PLI</h1>
-        <p className="muted">Spotify 플레이리스트를 YouTube Music으로 옮겨요. 음원 영상만 넣어요.</p>
-      </header>
-
-      {notice && (
-        <p className="notice" role="status">
-          {notice}
-        </p>
-      )}
-
-      <section aria-labelledby="s1">
-        <h2 id="s1">1. Spotify</h2>
-        {!SPOTIFY_CLIENT_ID ? (
-          <p className="error" role="alert">
-            Spotify 설정이 비어 있어요. 사이트 운영자에게 알려 주세요.
-          </p>
-        ) : loggedIn ? (
-          <p>
-            로그인했어요{load.kind === "ready" && load.myName ? ` (${load.myName})` : ""}.
-          </p>
-        ) : (
-          <button className="btn primary" onClick={() => void spotifyLogin()} disabled={busy}>
-            {busy ? "이동 중…" : "Spotify로 로그인"}
-          </button>
+    <div className="app">
+      <TopBar title={bar.title} {...(bar.back ? { onBack: nav.back } : {})} {...(bar.gear ? { onSettings: () => nav.push({ screen: "settings" }) } : {})} />
+      <main className="screen">
+        {notice && notice.screen === screen && (
+          <Notice tone="info" role="status">
+            {notice.text}
+          </Notice>
         )}
-      </section>
-
-      <section aria-labelledby="s2">
-        <h2 id="s2">2. Google (YouTube)</h2>
-        {!GOOGLE_CLIENT_ID ? (
-          <p className="muted">준비 중이에요.</p>
-        ) : inApp ? (
-          <p className="error" role="alert">
-            앱 안 브라우저에서는 Google 로그인이 막혀요. 오른쪽 위 메뉴에서 Safari나 Chrome으로 열어 주세요.
-          </p>
-        ) : googleOn ? (
-          <p>연결됐어요. 약 1시간 뒤 풀리면 다시 눌러 주세요.</p>
-        ) : googleLoad === "failed" ? (
-          <>
-            <p className="error" role="alert">
-              Google 연결 도구를 불러오지 못했어요. 네트워크나 광고 차단 설정을 확인한 뒤 다시 시도해 주세요.
-            </p>
-            <button className="btn" onClick={startGoogle}>
-              다시 시도
-            </button>
-          </>
-        ) : (
-          <button className="btn primary" onClick={googleConnect} disabled={!google || googleLoad !== "ready"}>
-            {googleLoad === "ready" ? "Google 연결" : "불러오는 중…"}
-          </button>
-        )}
-        {googleMsg && (
-          <p className="error" role="alert">
+        {googleMsg && screen !== "connect" && screen !== "settings" && screen !== "run" && (
+          <Notice tone="danger" role="alert">
             {googleMsg}
-          </p>
+          </Notice>
         )}
-      </section>
+        {showMessage && (
+          <Notice tone="info" role="status">
+            {transfer.message}
+          </Notice>
+        )}
 
-      <section aria-labelledby="s3">
-        <h2 id="s3">3. 옮길 플레이리스트</h2>
-        {!loggedIn && <p className="muted">Spotify로 로그인하면 내 목록이 보여요.</p>}
-        {loggedIn && load.kind === "loading" && <p aria-busy="true">불러오는 중…</p>}
-        {load.kind === "error" && (
-          <>
-            <p className="error" role="alert">
-              {load.message}
-            </p>
-            <button className="btn" onClick={() => void reload()}>
-              다시 시도
-            </button>
-          </>
+        {screen === "connect" && (
+          <ConnectScreen
+            inApp={inApp}
+            loggedIn={loggedIn}
+            myName={load.kind === "ready" ? load.myName : undefined}
+            spotifyBusy={busy}
+            onSpotifyLogin={() => void spotifyLogin()}
+            googleOn={googleOn}
+            googleLoad={googleLoad}
+            googleReady={!!google}
+            googleMsg={googleMsg}
+            onGoogleConnect={googleConnect}
+            onGoogleRetryLoad={startGoogle}
+            onContinue={() => nav.push({ screen: "playlists" })}
+            privacyHref={privacyHref}
+          />
         )}
-        {load.kind === "ready" && views.length === 0 && <p className="muted">플레이리스트가 없어요.</p>}
-        {load.kind === "ready" && views.length > 0 && (
-          <>
-            {mine.length === 0 && <p className="muted">옮길 수 있는 목록이 없어요.</p>}
-            <ul className="list">
-              {mine.map((v) => (
-                <li key={v.id} className="item">
-                  <label className="row">
-                    <input type="checkbox" checked={selected.has(v.id)} onChange={() => toggle(v.id)} />
-                    <span className="grow">
-                      <span className="name">{v.name}</span>
-                      <span className="muted small">{v.total === undefined ? "곡 수 모름" : `${v.total}곡`}</span>
-                    </span>
-                  </label>
-                  <OpenLink view={v} />
-                </li>
-              ))}
-            </ul>
-            {others.length > 0 && (
-              <details className="group">
-                <summary className="sum">옮길 수 없는 플레이리스트 ({others.length}개)</summary>
-                <p className="muted small">
-                  Spotify 개발자 약관 때문에 내가 만든 플레이리스트만 옮길 수 있어요. Spotify 앱에서 그 곡들을 내 새 플레이리스트에 담으면 이 목록에 나타나요.
-                </p>
-                <ul className="list">
-                  {others.map((v) => (
-                    <li key={v.id} className="item disabled">
-                      <span className="row grow">
-                        <span className="grow">
-                          <span className="name">{v.name}</span>
-                          <span className="muted small">
-                            {v.total === undefined ? "곡 수 모름" : `${v.total}곡`}
-                            {v.reason ? ` · ${v.reason}` : ""}
-                          </span>
-                        </span>
-                      </span>
-                      <OpenLink view={v} />
-                    </li>
-                  ))}
-                </ul>
-              </details>
-            )}
-            <div className="summary" aria-live="polite">
-              <p>
-                선택 {selected.size}개 · {songs}곡{unknown > 0 ? ` (곡 수를 모르는 ${unknown}개 제외)` : ""}
-              </p>
-              <p>
-                예상 {days}일. 하루 {SONGS_PER_DAY}곡까지 찾을 수 있고, 이 한도는 사이트를 쓰는 모두가 나눠 써요. 한도가 차면
-                {" "}
-                {formatReset(Date.now())}에 다시 돼요.
-              </p>
-            </div>
-          </>
-        )}
-        {loggedIn && (
-          <Transfer client={client} google={google} googleOn={googleOn} reconnect={googleConnect} spotifyLogin={() => void spotifyLogin()} views={views} selected={selected} songs={songs} />
-        )}
-      </section>
 
-      <section aria-labelledby="s4">
-        <h2 id="s4">설정</h2>
-        <div className="actions">
-          <button className="btn" onClick={spotifyLogout} disabled={!loggedIn}>
-            Spotify 로그아웃
-          </button>
-          <button className="btn" onClick={() => void googleDisconnect()} disabled={!googleOn}>
-            Google 연결 해제
-          </button>
-          {confirmWipe ? (
-            <>
-              <button className="btn danger" onClick={() => void wipe()}>
-                정말 지우기
-              </button>
-              <button className="btn" onClick={() => setConfirmWipe(false)}>
-                취소
-              </button>
-            </>
-          ) : (
-            <button className="btn" onClick={() => setConfirmWipe(true)}>
-              이 기기의 데이터 모두 삭제
-            </button>
-          )}
-        </div>
-      </section>
+        {(screen === "playlists" || screen === "method") && (
+          <PickScreen
+            active={screen === "playlists" ? "a" : "b"}
+            load={load}
+            views={views}
+            selected={selected}
+            onToggle={toggle}
+            songs={songs}
+            unknown={unknown}
+            days={days}
+            transfer={transfer}
+            googleOn={googleOn}
+            googleConnect={googleConnect}
+            reload={() => void reload()}
+            goMethod={() => nav.push({ screen: "method" })}
+            goImport={() => nav.push({ screen: "import" })}
+            goResult={() => nav.push({ screen: "result" })}
+          />
+        )}
 
-      <footer className="muted small">
-        <a href={`${BASE}privacy`}>개인정보처리방침</a> · 플레이리스트 정보는 Spotify에서 가져와요. Spotify·YouTube와 관계없는
-        개인 프로젝트예요.
-      </footer>
-    </main>
+        {screen === "preview" && (
+          <PreviewScreen
+            playlistId={importId ?? ""}
+            playlistName={transfer.nameOf(importId ?? "")}
+            songs={songs}
+            result={transfer.preview}
+            resetText={transfer.resetText()}
+            googleOn={googleOn}
+            googleConnect={googleConnect}
+            spotifyLogin={() => void spotifyLogin()}
+            onRun={() => void transfer.run(transfer.selectedIds)}
+            onBack={nav.back}
+          />
+        )}
+
+        {showImport && google && importId && (
+          <ImportCheck
+            key={importId}
+            client={client}
+            google={google}
+            playlistId={importId}
+            playlistName={transfer.nameOf(importId)}
+            jobs={transfer.jobs}
+            reconnect={googleConnect}
+            spotifyLogin={() => void spotifyLogin()}
+            // 검사한 그 목록으로만 실행한다(그 사이 선택이 바뀌어도 ImportCheck가 받은 id를 쓴다)
+            onStart={(id, ytPlaylistId) => void transfer.run([id], { [id]: ytPlaylistId })}
+            detail={importDetail}
+            phoneDetail={screen === "detail"}
+            onSelect={selectImport}
+          />
+        )}
+
+        {screen === "run" && <RunScreen progress={transfer.progress} wakeOk={transfer.wakeOk} stopping={transfer.stopping} onStop={transfer.abort} />}
+
+        {screen === "stopped" && transfer.stopped && (
+          <StoppedScreen
+            result={transfer.stopped}
+            resetText={transfer.resetText()}
+            googleOn={googleOn}
+            canResume={transfer.jobs.length > 0}
+            googleConnect={googleConnect}
+            spotifyLogin={() => void spotifyLogin()}
+            onResume={() => void transfer.run(transfer.jobs.map((j) => j.playlistId))}
+            onOther={() => nav.push({ screen: "playlists" })}
+            onShowResults={() => nav.push({ screen: "result" })}
+          />
+        )}
+
+        {showResult && transfer.results.length > 0 && (
+          <ResultScreen
+            results={transfer.results}
+            reviews={transfer.reviews}
+            resolve={transfer.resolve}
+            retry={(r) => void transfer.retryNotFound(r)}
+            canRetry={googleOn}
+            client={client}
+            google={google}
+            reconnect={googleConnect}
+            detail={resultDetail}
+            phoneDetail={screen === "detail"}
+            onSelect={selectResult}
+            onOther={() => nav.push({ screen: "playlists" })}
+            jobs={transfer.jobs}
+            googleOn={googleOn}
+            onResume={() => void transfer.run(transfer.results.filter((r) => transfer.jobs.some((j) => j.playlistId === r.playlistId)).map((r) => r.playlistId))}
+            onExtrasRemoved={transfer.dropExtras}
+          />
+        )}
+
+        {screen === "settings" && (
+          <SettingsScreen loggedIn={loggedIn} googleOn={googleOn} privacyHref={privacyHref} onLogout={spotifyLogout} onGoogleDisconnect={() => void googleDisconnect()} onWipe={wipe} />
+        )}
+      </main>
+    </div>
   );
 }
