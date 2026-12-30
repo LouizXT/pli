@@ -1,4 +1,4 @@
-import { isArtTrack, isOfficialAudio, parseArtTrackDescription, type VideoInfo } from "./art-track.ts";
+import { isArtTrack, isOfficialAudio, isOfficialMv, parseArtTrackDescription, type VideoInfo } from "./art-track.ts";
 import { albumsOf, artistsOf, titlesOf, type Lang } from "./names.ts";
 
 /**
@@ -34,6 +34,8 @@ export interface Evaluation {
   artTrack: boolean;
   /** 아트 트랙은 아니지만 소속사·가수가 올린 공식 음원 후보(사람이 확인해야 한다. 자동으로는 절대 넣지 않는다) */
   official?: true;
+  /** `official`인 후보 중 공식 뮤직비디오(공식 음원이 없을 때만 보여 준다. 사람이 직접 골라야만 들어간다) */
+  mv?: true;
   /** 앨범 이름이 같은가(앨범을 못 읽었거나 다르면 false) */
   albumOk?: boolean;
   /** 가수 이름이 같은가(`artistVariants`로 만든 이름 중 하나라도 같으면 true. 같은 앨범 규칙으로 확정한 경우에도 이름은 다르므로 false) */
@@ -50,9 +52,9 @@ export interface Evaluation {
 export interface Verdict {
   status: "matched" | "review" | "not_found";
   videoId?: string;
-  /** 1차 문을 통과한 후보 중 review 대상(아트 트랙 후보 먼저, 공식 업로드 나중) */
+  /** 1차 문을 통과한 후보 중 review 대상(아트 트랙 후보 먼저, 공식 업로드, 공식 뮤직비디오 순) */
   reviewIds: string[];
-  /** review인데 후보가 모두 공식 업로드(아트 트랙 후보 없음) */
+  /** review인데 후보가 모두 공식 업로드나 공식 뮤직비디오(아트 트랙 후보 없음) */
   officialOnly: boolean;
   evaluations: Evaluation[];
 }
@@ -67,11 +69,21 @@ export const ALBUM_ONLY_TOLERANCE_SEC = 2;
 
 /**
  * 판정 규칙의 버전. isArtTrack·decide의 규칙이나 검색어를 바꾸면 올린다.
- * 저장된 판정 결과(곡→영상)는 이 값이 같을 때만 쓴다.
- * 예외: 규칙이 넓어지기만 했고(확인 필요가 확정이 될 수만 있다) 저장된 확인 필요는 읽을 때 decide를 다시 돌리므로(findFirst),
- * 5단계의 가수 이름 비교·같은 앨범 규칙은 버전을 올리지 않았다. 같은 곡을 다시 검색하지 않아 하루 한도를 아낀다.
+ * 저장된 판정 결과(곡→영상)는 못 찾음이면 이 값이 같을 때만 쓴다(`usableResult`).
+ * 4: 공식 음원이 없는 곡은 공식 뮤직비디오를 확인 필요로 보여 준다. 규칙이 넓어지기만 했고 저장된 확정·확인 필요는
+ * 읽을 때 decide를 다시 돌리거나(findFirst) 그대로 맞으므로 버전 3 것도 계속 쓴다: 같은 곡을 다시 검색하지 않아 하루 한도를 아낀다.
+ * 못 찾음은 이제 공식 뮤직비디오가 나올 수 있으므로 다시 찾는다.
  */
-export const RULES_VERSION = 3;
+export const RULES_VERSION = 4;
+
+/** 저장된 확정·확인 필요를 쓸 수 있는 가장 낮은 규칙 버전(그 뒤로 규칙이 넓어지기만 했다) */
+export const COMPATIBLE_RULES = 3;
+
+/** 저장된 판정 결과를 쓸 수 있는가: 못 찾음은 버전이 정확히 같을 때만, 확정·확인 필요는 호환되는 버전이면 된다. */
+export function usableResult(outcome: "matched" | "review" | "not_found", rules: number): boolean {
+  if (outcome === "not_found") return rules === RULES_VERSION;
+  return rules >= COMPATIBLE_RULES && rules <= RULES_VERSION;
+}
 
 const VERSION_MARKERS: [string, RegExp][] = [
   ["live", /\blive\b|라이브|ライブ/],
@@ -189,19 +201,26 @@ const variantsOf = (names: string[]): Set<string> => new Set(names.flatMap(artis
 export const OFFICIAL_TOLERANCE_SEC = 3;
 /** 공식 업로드 후보의 가까운 정도: 아트 트랙 확인 필요(5)보다 낮고 아트 트랙 탈락(최대 4)보다 높다. */
 const OFFICIAL_RANK = 4.5;
+/** 공식 뮤직비디오 후보의 가까운 정도: 공식 업로드(4.5)보다 낮고 제목이 다른 아트 트랙 탈락(4)보다 높다. */
+const MV_RANK = 4.2;
+/** 뮤직비디오는 앞뒤에 장면(도입 대사·엔딩)이 붙어 원곡보다 길어지는 일이 흔하다: 원곡보다 최대 90초 긴 것까지 받는다. 짧은 쪽은 5초까지(음원 허용 오차와 같다). */
+export const MV_SHORTER_SEC = 5;
+export const MV_LONGER_SEC = 90;
 
 /** 탈락 코드별 가까운 정도(통과한 단계가 많을수록 큼). 음원이 아니면 0, 확인 필요 5, 확정 6. */
 const REJECT_RANK: Record<string, number> = { no_parse: 1, no_duration: 1, version_diff: 2, duration_diff: 3, title_diff: 4 };
 
 /**
- * 공식 업로드(소속사·가수가 올린 음원)는 절대 matched가 되지 않는다. 최대 review.
+ * 공식 업로드(소속사·가수가 올린 음원)와 공식 뮤직비디오(`mv`)는 절대 matched가 되지 않는다. 최대 review.
  * 모두 만족해야 review: 영상 제목에 곡의 본제목(2글자 이상)이 들어 있음, 영상 제목이나 채널 이름에 가수 이름(2글자 이상)이 들어 있음,
- * 길이 차 3초 이하, 버전 표기가 같음. 아니면 rejected.
+ * 길이 차가 허용 안(공식 업로드는 3초 이하, 뮤직비디오는 원곡보다 5초 짧음~90초 김), 버전 표기가 같음. 아니면 rejected.
  */
-function evaluateOfficial(track: SourceTrack, video: VideoInfo, base: Omit<Evaluation, "artTrack" | "rank" | "outcome" | "reasons" | "codes">): Evaluation {
-  const no = (reason: string): Evaluation => ({ ...base, artTrack: false, rank: 0, outcome: "rejected", reasons: [reason], codes: ["official_diff"] });
-  if (typeof video.durationSec !== "number" || !Number.isFinite(video.durationSec)) return no("공식 업로드지만 길이를 읽을 수 없음");
-  const diff = Math.abs(video.durationSec - track.durationMs / 1000);
+function evaluateOfficial(track: SourceTrack, video: VideoInfo, base: Omit<Evaluation, "artTrack" | "rank" | "outcome" | "reasons" | "codes">, mv: boolean): Evaluation {
+  const kind = mv ? "공식 뮤직비디오" : "공식 업로드";
+  const no = (reason: string): Evaluation => ({ ...base, artTrack: false, ...(mv ? { mv: true as const } : {}), rank: 0, outcome: "rejected", reasons: [reason], codes: [mv ? "mv_diff" : "official_diff"] });
+  if (typeof video.durationSec !== "number" || !Number.isFinite(video.durationSec)) return no(`${kind}지만 길이를 읽을 수 없음`);
+  const signed = video.durationSec - track.durationMs / 1000;
+  const diff = Math.abs(signed);
   const title = norm(video.title ?? "");
   const channel = norm(video.channelTitle ?? "");
   const titleOk = titlesOf(track).some((t) => {
@@ -212,16 +231,32 @@ function evaluateOfficial(track: SourceTrack, video: VideoInfo, base: Omit<Evalu
     .map(norm)
     .some((a) => a.length >= 2 && (title.includes(a) || channel.includes(a)));
   const versionOk = versionMarkers([...titlesOf(track), ...albumsOf(track)].join(" ")) === versionMarkers(video.title ?? "");
-  if (!titleOk || !artistOk || diff > OFFICIAL_TOLERANCE_SEC || !versionOk) return { ...no("공식 업로드지만 곡과 맞지 않음(제목·가수·길이·버전)"), durationDiffSec: diff };
+  const durationOk = mv ? signed >= -MV_SHORTER_SEC && signed <= MV_LONGER_SEC : diff <= OFFICIAL_TOLERANCE_SEC;
+  if (!titleOk || !artistOk || !durationOk || !versionOk) return { ...no(`${kind}지만 곡과 맞지 않음(제목·가수·길이·버전)`), durationDiffSec: diff };
+  if (!mv) {
+    return {
+      ...base,
+      durationDiffSec: diff,
+      artTrack: false,
+      official: true,
+      rank: OFFICIAL_RANK,
+      outcome: "review",
+      reasons: ["소속사나 가수가 올린 공식 음원 — 들어 보고 확인"],
+      codes: ["official_upload"],
+    };
+  }
+  const rounded = Math.round(diff);
+  const lengthNote = rounded >= 1 ? ` (원곡보다 ${rounded}초 ${signed > 0 ? "김" : "짧음"})` : "";
   return {
     ...base,
     durationDiffSec: diff,
     artTrack: false,
     official: true,
-    rank: OFFICIAL_RANK,
+    mv: true,
+    rank: MV_RANK,
     outcome: "review",
-    reasons: ["소속사나 가수가 올린 공식 음원 — 들어 보고 확인"],
-    codes: ["official_upload"],
+    reasons: [`공식 음원을 못 찾아 대신 보여 주는 공식 뮤직비디오 — 들어 보고 확인${lengthNote}`],
+    codes: ["official_mv"],
   };
 }
 
@@ -236,7 +271,8 @@ function evaluate(track: SourceTrack, video: VideoInfo): Evaluation {
   };
   const gate = isArtTrack(video);
   if (!gate.ok) {
-    if (isOfficialAudio(video)) return evaluateOfficial(track, video, base);
+    if (isOfficialAudio(video)) return evaluateOfficial(track, video, base, false);
+    if (isOfficialMv(video)) return evaluateOfficial(track, video, base, true);
     return { ...base, artTrack: false, rank: 0, outcome: "rejected", reasons: gate.reasons, codes: gate.codes };
   }
 
@@ -334,7 +370,13 @@ export function closest(evals: Evaluation[]): Evaluation | undefined {
  * 통과한 후보가 없으면 not_found — 대체 영상은 절대 고르지 않는다.
  */
 export function decide(track: SourceTrack, candidates: VideoInfo[]): Verdict {
-  const evaluations = candidates.map((c) => evaluate(track, c));
+  const all = candidates.map((c) => evaluate(track, c));
+  // 공식 뮤직비디오는 공식 음원 후보(확정, 또는 아트 트랙·공식 업로드 확인 필요)가 하나도 없을 때만 보여 준다.
+  // 가수가 다른 아트 트랙(artistOk 아님)만 있는 확인 필요는 가수가 올린 음원이 없는 것이라 뮤직비디오도 함께 보인다.
+  const hideMv = all.some((e) => !e.mv && (e.outcome === "matched" || (e.outcome === "review" && (e.official || e.artistOk))));
+  const evaluations = hideMv
+    ? all.map((e): Evaluation => (e.mv && e.outcome === "review" ? { ...e, rank: 0, outcome: "rejected", reasons: ["공식 음원 후보가 있어 뮤직비디오는 보여 주지 않음"], codes: ["mv_unneeded"] } : e))
+    : all;
   // 가수가 같은 것 → 앨범이 같은 것 → 길이 차가 작은 것, 같으면 검색 순서(먼저 나온 것)
   const better = (e: Evaluation, best: Evaluation): boolean => {
     if (!!e.artistOk !== !!best.artistOk) return !!e.artistOk;
@@ -345,8 +387,8 @@ export function decide(track: SourceTrack, candidates: VideoInfo[]): Verdict {
     .filter((e) => e.outcome === "matched")
     .reduce<Evaluation | undefined>((best, e) => (!best || better(e, best) ? e : best), undefined);
   const reviews = evaluations.filter((e) => e.outcome === "review");
-  // 아트 트랙 후보 먼저, 공식 업로드 나중
-  const reviewIds = [...reviews.filter((e) => !e.official), ...reviews.filter((e) => e.official)].map((e) => e.videoId);
+  // 아트 트랙 후보 먼저, 공식 업로드, 공식 뮤직비디오 순
+  const reviewIds = [...reviews.filter((e) => !e.official), ...reviews.filter((e) => e.official && !e.mv), ...reviews.filter((e) => e.mv)].map((e) => e.videoId);
   if (matched) return { status: "matched", videoId: matched.videoId, reviewIds, officialOnly: false, evaluations };
   if (reviewIds.length > 0) return { status: "review", reviewIds, officialOnly: reviews.every((e) => e.official), evaluations };
   return { status: "not_found", reviewIds: [], officialOnly: false, evaluations };

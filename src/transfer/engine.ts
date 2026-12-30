@@ -1,5 +1,5 @@
-import { isArtTrack, isOfficialAudio, parseArtTrackDescription, type VideoInfo } from "../core/art-track.ts";
-import { RULES_VERSION, closest, decide, normalizeText, splitTitle, type Evaluation, type Verdict } from "../core/match.ts";
+import { isArtTrack, isOfficialAudio, isOfficialMv, parseArtTrackDescription, type VideoInfo } from "../core/art-track.ts";
+import { RULES_VERSION, closest, decide, normalizeText, splitTitle, usableResult, type Evaluation, type Verdict } from "../core/match.ts";
 import { LATER_METHODS, artistsOf, laterQuery, titlesOf, topicQuery, type LaterMethod } from "../core/names.ts";
 import { nextPacificMidnight } from "../web/quota.ts";
 import { NotAudioError, addAudio } from "./add-audio.ts";
@@ -456,19 +456,19 @@ async function findArtistChannels(ctx: Ctx, track: SourceItem, query: string): P
 
 /**
  * 첫 찾기: 저장된 판정 → 가수 채널 → 검색 1회 → videos.list → decide(). YouTube에 아무것도 쓰지 않는다.
- * 저장된 판정(찾음·확인 필요·음원 못 찾음)은 규칙 버전이 같을 때만 쓴다. 확인 필요 후보는 쓰기 전에 videos.list와 1차 문으로 다시 확인한다.
+ * 저장된 판정(찾음·확인 필요·음원 못 찾음)은 규칙 버전이 맞을 때만 쓴다(`usableResult`: 못 찾음은 같을 때만, 나머지는 호환되는 옛 버전도). 확인 필요 후보는 쓰기 전에 videos.list와 1차 문으로 다시 확인한다.
  * 새로 찾은 not_found와 공식 업로드만 있는 확인 필요는 저장하지 않는다(나중 검색이 남아 있다). `final: false`가 그 표시다.
  */
 async function findFirst(ctx: Ctx, track: SourceItem): Promise<Lookup> {
   const { store, now, yt } = ctx.deps;
   const hit = await store.getResult(track.id, now());
   if (hit) {
-    if (hit.rules !== RULES_VERSION) await store.deleteResult(track.id);
+    if (!usableResult(hit.outcome, hit.rules)) await store.deleteResult(track.id);
     else if (hit.outcome === "matched" && hit.videoId) return { kind: "cached", videoId: hit.videoId };
     else if (hit.outcome === "not_found") return { kind: "verdict", verdict: NOT_FOUND_VERDICT, fromCache: true, final: true };
     else if (hit.outcome === "review" && hit.reviewIds) {
       const ids = hit.reviewIds;
-      const ok = (await read(ctx, () => yt.videos(ids))).filter((v) => isArtTrack(v).ok || isOfficialAudio(v));
+      const ok = (await read(ctx, () => yt.videos(ids))).filter((v) => isArtTrack(v).ok || isOfficialAudio(v) || isOfficialMv(v));
       const verdict = ok.length > 0 ? decide(track, ok) : NOT_FOUND_VERDICT;
       if (verdict.status !== "not_found") return { kind: "verdict", verdict, fromCache: true, final: true };
       await store.deleteResult(track.id); // 후보가 더는 음원이 아니다: 저장된 판정을 버리고 다시 찾는다
@@ -577,7 +577,7 @@ function tallyClosest(ctx: Ctx, statusOf: (id: string) => TrackStatus | undefine
     if (st !== "review" && st !== "not_found") continue;
     const e = ctx.best.get(id);
     if (!e || !e.artTrack) ctx.stats.noAudio++;
-    if (st === "review" && e?.official) ctx.stats.officialUpload++;
+    if (st === "review" && e?.official && !e.mv) ctx.stats.officialUpload++; // 공식 뮤직비디오 수는 codes.official_mv로 나온다
     tally(ctx, e?.codes[0] ?? "no_candidates");
     // 확인 필요로 끝난 곡: 가장 가까운 후보가 가진 이유 코드 조합(예 `album_diff+artist_diff`)
     if (st === "review" && e && e.codes.length > 0) {
@@ -676,7 +676,7 @@ async function listedAudio(run: Run, videoId: string, confirmed: boolean): Promi
   const video = (await read(ctx, () => ctx.deps.yt.videos([videoId]))).find((v) => v.id === videoId);
   if (!video) return undefined;
   if (isArtTrack(video).ok) return "art";
-  return confirmed && isOfficialAudio(video) ? "official" : undefined;
+  return confirmed && (isOfficialAudio(video) || isOfficialMv(video)) ? "official" : undefined;
 }
 
 async function addRow(run: Run, track: SourceItem, ytPlaylistId: string) {
@@ -1056,8 +1056,10 @@ export interface Candidate {
   title?: string;
   channelTitle?: string;
   durationSec?: number;
-  /** 아트 트랙이 아니라 소속사·가수가 올린 공식 음원(직접 들어 보고 골라야 한다) */
+  /** 아트 트랙이 아니라 소속사·가수가 올린 공식 음원이나 공식 뮤직비디오(직접 들어 보고 골라야 한다) */
   official?: boolean;
+  /** `official` 중 공식 뮤직비디오(공식 음원을 못 찾았을 때만 나온다) */
+  mv?: boolean;
   reasons: string[];
 }
 
@@ -1085,6 +1087,7 @@ const toCandidate = (e: Evaluation): Candidate => ({
   ...(e.channelTitle !== undefined ? { channelTitle: e.channelTitle } : {}),
   ...(e.durationSec !== undefined ? { durationSec: e.durationSec } : {}),
   ...(e.official ? { official: true } : {}),
+  ...(e.mv ? { mv: true } : {}),
   reasons: e.reasons,
 });
 
@@ -1241,8 +1244,9 @@ export async function loadReviewItems(deps: EngineDeps, playlistId: string, trac
   for (const row of rows) {
     const track = tracks.find((t) => t.id === row.trackId);
     if (!track) continue;
-    const cands = (row.reviewIds ?? []).map((id) => byId.get(id)).filter((v): v is VideoInfo => !!v && (isArtTrack(v).ok || isOfficialAudio(v)));
-    const evals = decide(track, cands).evaluations;
+    const cands = (row.reviewIds ?? []).map((id) => byId.get(id)).filter((v): v is VideoInfo => !!v && (isArtTrack(v).ok || isOfficialAudio(v) || isOfficialMv(v)));
+    // decide가 공식 음원이 있어 숨긴 뮤직비디오(mv·rejected)는 후보에서 뺀다.
+    const evals = decide(track, cands).evaluations.filter((e) => !(e.mv && e.outcome === "rejected"));
     out.push({ track, candidates: evals.map(toCandidate) });
   }
   return out;

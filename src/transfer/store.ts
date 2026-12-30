@@ -7,7 +7,7 @@ export interface JobRecord {
   playlistId: string;
   channelId: string;
   ytPlaylistId?: string;
-  /** 이 작업을 마지막으로 이어 한 판정 규칙 버전(RULES_VERSION). 없거나 다르면 옛 음원 없음·확인 필요 곡을 다시 찾는다. */
+  /** 이 작업을 마지막으로 이어 한 판정 규칙 버전(RULES_VERSION). 없거나 다르면 옛 음원 없음·확인 필요 곡을 다시 찾는다(저장된 판정 결과가 호환되면 검색 없이 다시 읽는다). */
   rules?: number;
   /** 앱에서 가져온 플레이리스트(YouTube Music 앱으로 먼저 옮긴 목록)에 이어 쓰는 작업. 새 플레이리스트를 만들지 않는다. */
   adopted?: true;
@@ -41,7 +41,7 @@ export interface ResultRecord {
   videoId?: string;
   /** review일 때 1차 문을 통과했던 후보 id */
   reviewIds?: string[];
-  /** 판정 규칙 버전(RULES_VERSION). 다르면 쓰지 않는다. */
+  /** 판정 규칙 버전(RULES_VERSION). 못 찾음은 같을 때만, 확정·확인 필요는 호환되는 옛 버전도 쓴다(`usableResult`). */
   rules: number;
   at: number;
 }

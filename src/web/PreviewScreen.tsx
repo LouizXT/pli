@@ -24,7 +24,7 @@ const CHIP: Record<PreviewItem["status"], { tone: ChipTone; label: string }> = {
   blocked: { tone: "warn", label: "찾지 않음" },
 };
 
-function CandidateList({ cands }: { cands: { videoId: string; title?: string; channelTitle?: string; durationSec?: number; official?: boolean; reasons: string[] }[] }) {
+function CandidateList({ cands }: { cands: { videoId: string; title?: string; channelTitle?: string; durationSec?: number; official?: boolean; mv?: boolean; reasons: string[] }[] }) {
   return (
     <ul className="cands">
       {cands.map((c) => (
@@ -32,7 +32,7 @@ function CandidateList({ cands }: { cands: { videoId: string; title?: string; ch
           <a href={`${YT_WATCH}${c.videoId}`} target="_blank" rel="noreferrer noopener">
             {c.title ?? "영상"}
           </a>{" "}
-          {c.official && <strong className="small">공식 업로드</strong>}{" "}
+          {c.official && <strong className="small">{c.mv ? "공식 뮤직비디오" : "공식 업로드"}</strong>}{" "}
           <span className="muted small">
             {c.channelTitle ?? ""} {fmtDur(c.durationSec)} — {c.reasons.join(", ")}
           </span>

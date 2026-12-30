@@ -9,7 +9,7 @@ import { Button } from "./ui.tsx";
 export const YT_WATCH = "https://www.youtube.com/watch?v=";
 export const MUSIC_SEARCH = "https://music.youtube.com/search?q=";
 export const YT_TERMS = "https://www.youtube.com/t/terms";
-export const NOT_FOUND_NOTE = "앱이 찾지 못한 곡이에요. 유튜브 뮤직에는 있을 수 있어요. 뮤직비디오나 다른 영상으로 대신하지 않아요.";
+export const NOT_FOUND_NOTE = "공식 음원도 공식 뮤직비디오도 찾지 못한 곡이에요. 유튜브 뮤직에는 있을 수 있어요.";
 
 export const STOP_TEXT: Record<StopReason, (resetText: string) => string> = {
   finished: () => "",

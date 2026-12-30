@@ -142,7 +142,7 @@ export function ConnectScreen(p: Props) {
             <br />
             YouTube Music으로 옮겨요
           </h2>
-          <p className="muted">음원 영상만 넣어요. 뮤직비디오나 다른 영상으로 대신하지 않아요.</p>
+          <p className="muted">음원 영상만 자동으로 넣어요. 공식 음원이 없는 곡은 공식 뮤직비디오를 보여 주고, 직접 고른 것만 넣어요.</p>
         </>
       )}
     </div>

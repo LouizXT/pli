@@ -10,7 +10,7 @@ import type { SpotifyClient } from "./spotify-api.ts";
 import { getStore, makeEngineDeps } from "./transfer-env.ts";
 import { SHOWS_CODE, STOP_TEXT, lockManager } from "./transfer-ui.tsx";
 
-const NOT_AUDIO_TEXT = "공식 음원 영상이 아니라서 넣지 않았어요. 유튜브 뮤직에서 곡의 「공유」 링크를 복사해 주세요.";
+const NOT_AUDIO_TEXT = "공식 음원이나 공식 뮤직비디오가 아니라서 넣지 않았어요. 유튜브 뮤직에서 곡의 「공유」 링크를 복사해 주세요.";
 
 /** 옮기기가 어떻게 끝났는지: 끝까지 함 / 중간에 멈춤 / 시작하지 못함·다른 탭이 하는 중 */
 export type RunEnd = "result" | "stopped" | "none";

@@ -522,7 +522,7 @@ export function ImportCheck({ client, google, playlistId, playlistName, images, 
             {missing > 0
               ? `빠진 곡마다 검색을 최대 ${MAX_SEARCHES}번 해서 검색은 최대 ${missing * MAX_SEARCHES}회 써요. 하루 100회를 이 사이트를 쓰는 모두가 나눠 써서, 모자라면 다음 날 「이어서 옮기기」로 이어서 해요.`
               : "검색은 하지 않아요. 확인이 필요한 곡을 화면에 보여 드려요."}{" "}
-            음원 영상만 넣고, 목록에 이미 있는 영상은 빼지 않아요. 옮기는 동안 이 화면을 켜 두세요.
+            음원 영상만 자동으로 넣고, 목록에 이미 있는 영상은 빼지 않아요. 옮기는 동안 이 화면을 켜 두세요.
           </p>
           {otherJob && <Notice tone="warn">이 Spotify 목록에 하던 다른 작업이 저장돼 있어요. 시작하면 그 기록은 지우고 새로 시작해요(이미 만든 플레이리스트는 그대로 남아요).</Notice>}
         </DialogText>

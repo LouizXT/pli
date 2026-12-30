@@ -61,54 +61,54 @@ export function isArtTrack(video: Partial<VideoInfo> | null | undefined): ArtTra
 /** 제목에 있어야 하는 음원 표시 */
 const AUDIO_MARKS = /official\s*audio|audio\s*only|[([【]\s*audio\s*[)\]】]|공식\s*음원|음원|公式音源|音源/;
 
-/** 제목에 하나라도 있으면 음원이 아닌 영상(영문 짧은 말은 낱말 경계로) */
-const FORBIDDEN_MARKS = new RegExp(
-  [
-    String.raw`\bmv\b`,
-    String.raw`\bm\/v\b`,
-    String.raw`music\s*video`,
-    "뮤직비디오",
-    String.raw`\blive\b`,
-    "라이브",
-    "ライブ",
-    String.raw`\bperformance\b`,
-    String.raw`\bdance\b`,
-    "안무",
-    String.raw`\blyrics?\b`,
-    "가사",
-    String.raw`\bcover\b`,
-    "커버",
-    "歌ってみた",
-    "弾いてみた",
-    String.raw`\bkaraoke\b`,
-    "노래방",
-    "カラオケ",
-    String.raw`\binst(?:rumental)?\b`,
-    String.raw`\bremix\b`,
-    String.raw`\bsped\s*up\b`,
-    String.raw`\bslowed\b`,
-    String.raw`\bnightcore\b`,
-    String.raw`\b1\s*hours?\b`,
-    "1\\s*시간",
-    String.raw`\bloop\b`,
-    String.raw`\bteaser\b`,
-    "티저",
-    String.raw`\btrailer\b`,
-    String.raw`\breaction\b`,
-    String.raw`\bgameplay\b`,
-    String.raw`\bplaythrough\b`,
-    "플레이\\s*영상",
-    "채보",
-    String.raw`\bchart\b`,
-    String.raw`\bfc\b`,
-    String.raw`\bap\b`,
-    String.raw`\bfull\s*combo\b`,
-    String.raw`\ball\s*perfect\b`,
-    "리듬게임",
-    "音ゲー",
-    "譜面",
-  ].join("|"),
-);
+/** 뮤직비디오 표시. 공식 음원 판정은 이것이 있으면 탈락시킨다(공식 뮤직비디오 판정은 `MV_MARKS`) */
+const MV_FORBIDDEN = [String.raw`\bmv\b`, String.raw`\bm\/v\b`, String.raw`music\s*video`, "뮤직비디오"];
+
+/** 제목에 하나라도 있으면 음원도 뮤직비디오도 아닌 영상(영문 짧은 말은 낱말 경계로) */
+const OTHER_FORBIDDEN = [
+  String.raw`\blive\b`,
+  "라이브",
+  "ライブ",
+  String.raw`\bperformance\b`,
+  String.raw`\bdance\b`,
+  "안무",
+  String.raw`\blyrics?\b`,
+  "가사",
+  String.raw`\bcover\b`,
+  "커버",
+  "歌ってみた",
+  "弾いてみた",
+  String.raw`\bkaraoke\b`,
+  "노래방",
+  "カラオケ",
+  String.raw`\binst(?:rumental)?\b`,
+  String.raw`\bremix\b`,
+  String.raw`\bsped\s*up\b`,
+  String.raw`\bslowed\b`,
+  String.raw`\bnightcore\b`,
+  String.raw`\b1\s*hours?\b`,
+  "1\\s*시간",
+  String.raw`\bloop\b`,
+  String.raw`\bteaser\b`,
+  "티저",
+  String.raw`\btrailer\b`,
+  String.raw`\breaction\b`,
+  String.raw`\bgameplay\b`,
+  String.raw`\bplaythrough\b`,
+  "플레이\\s*영상",
+  "채보",
+  String.raw`\bchart\b`,
+  String.raw`\bfc\b`,
+  String.raw`\bap\b`,
+  String.raw`\bfull\s*combo\b`,
+  String.raw`\ball\s*perfect\b`,
+  "리듬게임",
+  "音ゲー",
+  "譜面",
+];
+
+const FORBIDDEN_MARKS = new RegExp([...MV_FORBIDDEN, ...OTHER_FORBIDDEN].join("|"));
+const OTHER_FORBIDDEN_MARKS = new RegExp(OTHER_FORBIDDEN.join("|"));
 
 /**
  * 아트 트랙은 아니지만 소속사·가수가 직접 올린 공식 음원인가. 자동으로 넣지 않는다:
@@ -122,6 +122,42 @@ export function isOfficialAudio(video: Partial<VideoInfo> | null | undefined): b
   if (typeof video.title !== "string" || video.title === "") return false;
   const t = video.title.normalize("NFKC").toLowerCase();
   return AUDIO_MARKS.test(t) && !FORBIDDEN_MARKS.test(t);
+}
+
+/** 제목에 있어야 하는 뮤직비디오 표시 */
+const MV_MARKS = /\bmv\b|\bm\/v\b|music\s*video|official\s*video|뮤직\s*비디오|뮤비|ミュージック・?ビデオ/;
+
+/** 뮤직비디오에만 더 적용하는 금지 표시(제작 영상·미리보기·비공식 영상) */
+const MV_EXTRA_FORBIDDEN = new RegExp(
+  [
+    String.raw`\bbehind\b`,
+    "비하인드",
+    String.raw`\bmaking\b`,
+    "메이킹",
+    "メイキング",
+    String.raw`\bpreview\b`,
+    String.raw`\bshorts?\b`,
+    String.raw`\bpractice\b`,
+    String.raw`\bunofficial\b`,
+    String.raw`\bfan\s*-?made\b`,
+    String.raw`\bamv\b`,
+    String.raw`\bmmd\b`,
+    "자작",
+  ].join("|"),
+);
+
+/**
+ * 공식 음원(아트 트랙·isOfficialAudio)이 없을 때 대신 보여 주는 공식 뮤직비디오인가. 자동으로 넣지 않는다:
+ * 이 결과는 사람이 직접 고른 경우(addAudio의 confirmed)에만 쓰인다.
+ * 모두 필수: licensedContent가 true, 카테고리 10, 제목에 뮤직비디오 표시, 제목에 음원 표시가 없음(모순된 제목은 탈락),
+ * 제목에 다른 금지 표시(라이브·안무·가사·커버·리믹스·티저·제작 영상 등)가 없음. 값이 없으면 탈락.
+ */
+export function isOfficialMv(video: Partial<VideoInfo> | null | undefined): boolean {
+  if (!video || typeof video !== "object") return false;
+  if (video.licensedContent !== true || video.categoryId !== "10") return false;
+  if (typeof video.title !== "string" || video.title === "") return false;
+  const t = video.title.normalize("NFKC").toLowerCase();
+  return MV_MARKS.test(t) && !AUDIO_MARKS.test(t) && !OTHER_FORBIDDEN_MARKS.test(t) && !MV_EXTRA_FORBIDDEN.test(t);
 }
 
 export interface ParsedDescription {

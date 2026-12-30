@@ -30,7 +30,7 @@ function LinkField({ busy, onPick, setErr }: { busy: boolean; onPick: (id: strin
   return (
     <div className="linkfield">
       <label className="small muted">
-        YouTube 링크 붙여넣기 (음원 영상만 받아요)
+        YouTube 링크 붙여넣기 (음원이나 공식 뮤직비디오만 받아요)
         <input className="input" type="url" inputMode="url" value={link} onChange={(e) => setLink(e.target.value)} placeholder="https://music.youtube.com/watch?v=…" />
       </label>
       <Button small disabled={busy || link.trim() === ""} onClick={paste}>
@@ -99,7 +99,7 @@ function ReviewCard({ item, onResolve }: { item: ReviewItem; onResolve: (c: Reso
               {c.title ?? "영상"}
             </a>
             <span className="muted small">
-              {c.official && <strong> 공식 업로드 · </strong>}
+              {c.official && <strong> {c.mv ? "공식 뮤직비디오" : "공식 업로드"} · </strong>}
               {c.channelTitle ?? ""} {fmtDur(c.durationSec)}
             </span>
             <span className="reason small">{c.reasons.join(", ") || "다른 점 없음"}</span>
@@ -243,7 +243,7 @@ export function ResultScreen({ results, reviews, resolve, retry, canRetry, clien
         </Button>
       )}
       <p className="muted small">
-        「음원 못 찾음」은 앱이 찾지 못한 곡이에요. 유튜브 뮤직에는 있을 수 있어요. 뮤직비디오나 다른 영상으로 대신하지 않아요.
+        「음원 못 찾음」은 공식 음원도 공식 뮤직비디오도 찾지 못한 곡이에요. 유튜브 뮤직에는 있을 수 있어요.
       </p>
       <Diagnostics counts={total} stats={stats} />
       <a className="small terms" href={YT_TERMS} target="_blank" rel="noreferrer noopener">
@@ -267,7 +267,7 @@ export function ResultScreen({ results, reviews, resolve, retry, canRetry, clien
       <div className="panel" hidden={sel !== "review"}>
         <div className="stack">
           <h2 className="t-heading wide-only">확인 필요 {total.review}곡</h2>
-          <p className="muted small">맞는 음원인지 확신하지 못한 곡이에요. 들어 보고 골라 주세요.</p>
+          <p className="muted small">맞는 음원인지 확신하지 못한 곡이에요. 공식 음원이 없는 곡은 공식 뮤직비디오를 보여 줘요. 들어 보고 골라 주세요.</p>
           {total.review === 0 && <p>확인이 필요한 곡이 없어요.</p>}
           {results.map((r) => {
             const items = reviews[r.playlistId] ?? [];
@@ -290,7 +290,7 @@ export function ResultScreen({ results, reviews, resolve, retry, canRetry, clien
       <div className="panel" hidden={sel !== "not_found"}>
         <div className="stack">
           <h2 className="t-heading wide-only">음원 못 찾음 {total.not_found}곡</h2>
-          <p className="muted small">{NOT_FOUND_NOTE} 유튜브 뮤직에서 곡을 찾아 「공유」 링크를 붙여 넣으면 음원일 때만 넣어요.</p>
+          <p className="muted small">{NOT_FOUND_NOTE} 유튜브 뮤직에서 곡을 찾아 「공유」 링크를 붙여 넣으면 음원이거나 공식 뮤직비디오일 때만 넣어요.</p>
           {total.not_found === 0 && <p>음원을 못 찾은 곡이 없어요.</p>}
           {results.map((r) => {
             const nf = r.rows.filter((x) => x.status === "not_found");
