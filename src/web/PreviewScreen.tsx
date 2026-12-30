@@ -1,9 +1,10 @@
 import { useState } from "react";
 import type { PreviewItem, PreviewResult } from "../transfer/engine.ts";
+import type { CoverImage } from "./spotify-api.ts";
 import { emptyCounts } from "../transfer/types.ts";
 import { RunConfirm } from "./RunConfirm.tsx";
 import { Diagnostics, NOT_FOUND_NOTE, SHOWS_CODE, STOP_TEXT, YT_WATCH, artistLine, fmtDur } from "./transfer-ui.tsx";
-import { BottomBar, Button, Chip, Cover, Notice, ProgressBar, SkeletonRow, Split, progressParts, type ChipTone } from "./ui.tsx";
+import { BottomBar, Button, Chip, Cover, Notice, ProgressBar, SkeletonRow, SpotifyLink, Split, progressParts, type ChipTone } from "./ui.tsx";
 
 export function countPreview(r: PreviewResult) {
   const c = emptyCounts();
@@ -45,6 +46,9 @@ interface Props {
   /** 곡 모양 그림과 이름에 쓸 플레이리스트 */
   playlistId: string;
   playlistName: string;
+  /** Spotify 커버와 열기 주소(없으면 그림·로고만) */
+  images?: readonly CoverImage[] | undefined;
+  url?: string | undefined;
   /** 「N곡 옮기기」의 N */
   songs: number;
   result: PreviewResult | undefined;
@@ -66,11 +70,12 @@ export function PreviewScreen(p: Props) {
     return (
       <div className="stack" aria-busy="true">
         <div className="hero">
-          <Cover id={p.playlistId} size="lg" />
+          <Cover id={p.playlistId} images={p.images} size="lg" />
           <div className="hero-text">
             <span className="t-body-strong">{p.playlistName}</span>
             <span className="t-body-strong">찾는 중이에요.</span>
             <span className="muted small">YouTube에는 아무것도 쓰지 않아요.</span>
+            <SpotifyLink name={p.playlistName} href={p.url} />
           </div>
         </div>
         <div className="plist">
@@ -104,11 +109,12 @@ export function PreviewScreen(p: Props) {
   const left = (
     <>
       <div className="hero">
-        <Cover id={p.playlistId} size="lg" />
+        <Cover id={p.playlistId} images={p.images} size="lg" />
         <div className="hero-text">
           <span className="t-body-strong">{p.playlistName}</span>
           <span className="t-number">{counts.matched}곡</span>
           <span className="muted small">{total}곡 중에 음원을 찾았어요</span>
+          <SpotifyLink name={p.playlistName} href={p.url} />
         </div>
       </div>
       <ProgressBar parts={parts} total={total} label="찾아본 결과" addedLabel="찾음" legend={false} />

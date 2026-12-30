@@ -1,3 +1,5 @@
+import { SPOTIFY_IMAGE_HOSTS } from "../src/web/cover-hosts.ts";
+
 // 배포 페이지의 Content-Security-Policy. GIS 항목은 공식 문서(Google Identity Services, 클라이언트 라이브러리
 // 로드 안내의 CSP 절)의 값 그대로다: script-src .../gsi/client, frame-src .../gsi/, connect-src .../gsi/, style-src .../gsi/style.
 export const CSP_DIRECTIVES: Record<string, string[]> = {
@@ -16,7 +18,8 @@ export const CSP_DIRECTIVES: Record<string, string[]> = {
     // YouTube Data API v3
     "https://www.googleapis.com",
   ],
-  "img-src": ["'self'", "data:"],
+  // 플레이리스트 커버는 Spotify 이미지 서버에서 브라우저가 직접 불러온다(호스트는 src/web/cover-hosts.ts, 와일드카드 없음).
+  "img-src": ["'self'", "data:", ...SPOTIFY_IMAGE_HOSTS.map((h) => `https://${h}`)],
   "object-src": ["'none'"],
   "base-uri": ["'self'"],
   "form-action": ["'self'"],

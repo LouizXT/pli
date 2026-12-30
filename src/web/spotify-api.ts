@@ -1,3 +1,4 @@
+import { SPOTIFY_IMAGE_HOSTS } from "./cover-hosts.ts";
 import { refreshSpotify, type AuthDeps } from "./spotify-auth.ts";
 import { clearTokens, loadTokens } from "./store.ts";
 
@@ -103,6 +104,54 @@ export function parseMe(body: unknown): Me | undefined {
   return { id, ...(displayName ? { displayName } : {}) };
 }
 
+/** 플레이리스트 커버 한 장. `url`은 하루 안에 만료되므로 저장하지 않고 메모리에서만 쓴다. */
+export interface CoverImage {
+  url: string;
+  /** 너비(px). 응답이 null이면 없다 */
+  width?: number;
+}
+
+/** 허용한 Spotify 이미지 서버(https, 호스트 정확히 일치, 사용자 정보·포트 없음)의 주소만 받는다. */
+function trustedImageUrl(v: unknown): string | undefined {
+  if (typeof v !== "string") return undefined;
+  try {
+    const u = new URL(v);
+    if (u.protocol !== "https:" || u.username || u.password || u.port || !SPOTIFY_IMAGE_HOSTS.includes(u.hostname)) return undefined;
+    return v;
+  } catch {
+    return undefined;
+  }
+}
+
+/** `images`는 큰 것부터 최대 3장이고 비어 있을 수 있다. 잘못된 항목은 조용히 버린다. */
+export function parseImages(v: unknown): CoverImage[] {
+  const out: CoverImage[] = [];
+  for (const raw of Array.isArray(v) ? v : []) {
+    if (!isObj(raw)) continue;
+    const url = trustedImageUrl(raw.url);
+    if (!url) continue;
+    const w = raw.width;
+    out.push({ url, ...(typeof w === "number" && Number.isFinite(w) && w > 0 ? { width: w } : {}) });
+  }
+  return out;
+}
+
+/**
+ * 화면에 맞는 커버 한 장: 너비가 px 이상인 것 중 가장 작은 것. 없으면 너비를 모르는 첫 장(가장 큰 것), 그것도 없으면 가장 큰 것.
+ * 너비를 모르는 것만 있으면 첫 장이다. 비어 있으면 undefined.
+ */
+export function pickCover(images: readonly CoverImage[] | undefined, px: number): CoverImage | undefined {
+  if (!images || images.length === 0) return undefined;
+  let fit: CoverImage | undefined;
+  let biggest: CoverImage | undefined;
+  for (const img of images) {
+    if (img.width === undefined) continue;
+    if (img.width >= px && (!fit || img.width < (fit.width ?? Infinity))) fit = img;
+    if (!biggest || img.width > (biggest.width ?? 0)) biggest = img;
+  }
+  return fit ?? images.find((i) => i.width === undefined) ?? biggest ?? images[0];
+}
+
 export interface PlaylistSummary {
   id: string;
   name: string;
@@ -110,6 +159,8 @@ export interface PlaylistSummary {
   /** 곡 수. 응답에 없으면 undefined */
   total?: number;
   url?: string;
+  /** 커버(허용한 이미지 서버의 것만). 없으면 필드가 없다 */
+  images?: CoverImage[];
 }
 
 export function parsePlaylistPage(body: unknown): { items: PlaylistSummary[]; next?: string } {
@@ -125,7 +176,8 @@ export function parsePlaylistPage(body: unknown): { items: PlaylistSummary[]; ne
     const countObj = isObj(raw.items) ? raw.items : isObj(raw.tracks) ? raw.tracks : undefined;
     const total = countObj && typeof countObj.total === "number" ? countObj.total : undefined;
     const url = isObj(raw.external_urls) ? str(raw.external_urls.spotify) : undefined;
-    items.push({ id, name, ownerId, ...(total !== undefined ? { total } : {}), ...(url ? { url } : {}) });
+    const images = parseImages(raw.images);
+    items.push({ id, name, ownerId, ...(total !== undefined ? { total } : {}), ...(url ? { url } : {}), ...(images.length > 0 ? { images } : {}) });
   }
   return { items, ...(str(body.next) ? { next: str(body.next) as string } : {}) };
 }

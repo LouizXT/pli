@@ -8,9 +8,10 @@ import { parseVideoId } from "../transfer/youtube.ts";
 import type { GoogleSession } from "./google.ts";
 import { ExtrasPanel, makeRemover } from "./ImportCheck.tsx";
 import type { ResultDetail } from "./nav.ts";
+import type { CoverLookup } from "./RunScreen.tsx";
 import type { SpotifyClient } from "./spotify-api.ts";
 import { Diagnostics, MUSIC_SEARCH, NOT_FOUND_NOTE, YT_TERMS, YT_WATCH, artistLine, fmtDur } from "./transfer-ui.tsx";
-import { BottomBar, Button, Chip, Cover, NavRow, ProgressBar, Split, partsOfCounts, type ChipTone } from "./ui.tsx";
+import { BottomBar, Button, Chip, Cover, NavRow, OpenLink, ProgressBar, SpotifyLink, SpotifyLogo, Split, partsOfCounts, type ChipTone } from "./ui.tsx";
 
 type Resolve = (playlistId: string, trackId: string, choice: ResolveChoice) => Promise<string | undefined>;
 
@@ -119,6 +120,16 @@ function ReviewCard({ item, onResolve }: { item: ReviewItem; onResolve: (c: Reso
   );
 }
 
+/** 여러 목록을 보여 줄 때 목록별 제목 줄: 이름과 Spotify에서 여는 「열기」 링크 */
+function ListTitle({ text, name, url }: { text: string; name: string; url: string | undefined }) {
+  return (
+    <div className="list-title">
+      <h3 className="t-body-strong">{text}</h3>
+      <OpenLink name={name} url={url} />
+    </div>
+  );
+}
+
 interface Props {
   results: RunResult[];
   reviews: Record<string, ReviewItem[]>;
@@ -141,10 +152,11 @@ interface Props {
   onResume: () => void;
   /** 남는 영상을 뺐다: 결과의 남는 영상 목록에서도 지운다 */
   onExtrasRemoved: (playlistId: string, videoIds: string[]) => void;
+  lookup: CoverLookup;
 }
 
 /** 결과: 왼쪽 요약과 메뉴, 오른쪽 내용. 메뉴의 내용은 모두 그려 둔 채 가려서(붙여 넣던 링크가 그대로) 바꾼다. */
-export function ResultScreen({ results, reviews, resolve, retry, canRetry, client, google, reconnect, detail, phoneDetail, onSelect, onOther, jobs, googleOn, onResume, onExtrasRemoved }: Props) {
+export function ResultScreen({ results, reviews, resolve, retry, canRetry, client, google, reconnect, detail, phoneDetail, onSelect, onOther, jobs, googleOn, onResume, onExtrasRemoved, lookup }: Props) {
   const total = sumCounts(results.map((r) => r.counts));
   const skipped = total.skipped + results.reduce((n, r) => n + r.skippedLocal, 0);
   const dup = total.duplicate + results.reduce((n, r) => n + r.repeats, 0);
@@ -182,11 +194,19 @@ export function ResultScreen({ results, reviews, resolve, retry, canRetry, clien
   const leftCol = (
     <>
       <div className="hero">
-        <Cover id={results[0]?.playlistId ?? "result"} size="lg" />
+        {/* 목록이 여럿이면 첫 목록의 커버 대신 그림과 로고(링크 없음)를 쓰고, 목록별 제목 줄에 「열기」를 둔다 */}
+        <Cover id={results[0]?.playlistId ?? "result"} images={many || !results[0] ? undefined : lookup.coverOf(results[0].playlistId)} size="lg" />
         <div className="hero-text">
           <span className="t-body-strong">{many ? `플레이리스트 ${results.length}개` : (results[0]?.name ?? "")}</span>
           <span className="t-number">{total.added}곡</span>
           <span className="muted small">{adopted ? `${trackCount}곡 중 들어 있는 음원이에요` : `${trackCount}곡 중에 넣었어요`}</span>
+          {many || !results[0] ? (
+            <div className="logo-line">
+              <SpotifyLogo />
+            </div>
+          ) : (
+            <SpotifyLink name={results[0].name} href={lookup.linkOf(results[0].playlistId)} />
+          )}
         </div>
       </div>
       <ProgressBar parts={partsOfCounts(total, trackCount)} total={trackCount} label="결과" addedLabel={adopted ? "들어 있는 음원" : "넣음"} legend={false} />
@@ -254,11 +274,7 @@ export function ResultScreen({ results, reviews, resolve, retry, canRetry, clien
             if (r.counts.review === 0) return null;
             return (
               <section key={r.playlistId} aria-label={`확인 필요: ${r.name}`} className="stack">
-                {many && (
-                  <h3 className="t-body-strong">
-                    {r.name} ({r.counts.review}곡)
-                  </h3>
-                )}
+                {many && <ListTitle text={`${r.name} (${r.counts.review}곡)`} name={r.name} url={lookup.linkOf(r.playlistId)} />}
                 {items.length === 0 && <p className="muted small">후보를 읽지 못했어요. 「이어서 옮기기」를 누르면 다시 보여요.</p>}
                 <ul className="cards">
                   {items.map((it) => (
@@ -281,11 +297,7 @@ export function ResultScreen({ results, reviews, resolve, retry, canRetry, clien
             if (nf.length === 0) return null;
             return (
               <section key={r.playlistId} aria-label={`음원 못 찾음: ${r.name}`} className="stack">
-                {many && (
-                  <h3 className="t-body-strong">
-                    {r.name} ({nf.length}곡)
-                  </h3>
-                )}
+                {many && <ListTitle text={`${r.name} (${nf.length}곡)`} name={r.name} url={lookup.linkOf(r.playlistId)} />}
                 <Button block disabled={!canRetry} onClick={() => retry(r)}>
                   음원 못 찾은 곡 다시 찾기
                 </Button>
@@ -307,7 +319,7 @@ export function ResultScreen({ results, reviews, resolve, retry, canRetry, clien
         <div className="stack">
           {extraLists.map(({ r, keep, ytPlaylistId, channelId }) => (
             <section key={`extras-${r.playlistId}`} aria-label={`남는 영상: ${r.name}`} className="stack">
-              {many && <h3 className="t-body-strong">남는 영상 · {r.name}</h3>}
+              {many && <ListTitle text={`남는 영상 · ${r.name}`} name={r.name} url={lookup.linkOf(r.playlistId)} />}
               <ExtrasPanel
                 extras={r.extras ?? []}
                 keep={keep}
@@ -327,7 +339,7 @@ export function ResultScreen({ results, reviews, resolve, retry, canRetry, clien
             <h2 className="t-heading wide-only">전체 목록 {trackCount}곡</h2>
             {results.map((r) => (
               <section key={r.playlistId} aria-label={`전체 목록: ${r.name}`} className="stack">
-                {many && <h3 className="t-body-strong">{r.name}</h3>}
+                {many && <ListTitle text={r.name} name={r.name} url={lookup.linkOf(r.playlistId)} />}
                 <div className="card card-flush">
                   <ul className="songs">
                     {r.tracks.map((t) => {

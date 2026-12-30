@@ -1,21 +1,29 @@
 import type { Progress, RunResult } from "../transfer/engine.ts";
 import { STOP_TITLE, NEEDS_GOOGLE, SHOWS_CODE, stopBody } from "./transfer-ui.tsx";
-import { BottomBar, Button, Cover, Notice, ProgressBar, Split, progressParts } from "./ui.tsx";
+import type { CoverImage } from "./spotify-api.ts";
+import { BottomBar, Button, Cover, Notice, ProgressBar, SpotifyLink, Split, progressParts } from "./ui.tsx";
+
+/** 플레이리스트 id로 Spotify 커버와 열기 주소를 찾는다(저장하지 않고 지금 읽어 둔 목록에서만 찾는다). */
+export interface CoverLookup {
+  coverOf: (id: string) => readonly CoverImage[] | undefined;
+  linkOf: (id: string) => string | undefined;
+}
 
 interface RunProps {
   progress: Progress | undefined;
   wakeOk: boolean;
   stopping: boolean;
   onStop: () => void;
+  lookup: CoverLookup;
 }
 
 /** 옮기는 중. 설정 톱니도 뒤로 가기도 없다(멈추려면 「멈추기」). */
-export function RunScreen({ progress, wakeOk, stopping, onStop }: RunProps) {
+export function RunScreen({ progress, wakeOk, stopping, onStop, lookup }: RunProps) {
   const parts = progress ? progressParts(progress.counts, progress.total) : undefined;
   const retry = progress?.counts.retry ?? 0;
   const left = (
     <div className="run-cover">
-      <Cover id={progress?.playlistId ?? "run"} size="run" />
+      <Cover id={progress?.playlistId ?? "run"} images={progress ? lookup.coverOf(progress.playlistId) : undefined} size="run" />
     </div>
   );
   const right = (
@@ -24,6 +32,7 @@ export function RunScreen({ progress, wakeOk, stopping, onStop }: RunProps) {
         <h2 className="t-title" data-title-focus="" tabIndex={-1}>
           {progress?.name ?? "시작하는 중…"}
         </h2>
+        {progress && <SpotifyLink name={progress.name} href={lookup.linkOf(progress.playlistId)} />}
         {progress && parts && progress.total > 0 && (
           <>
             <div className="count-line" aria-hidden="true">
@@ -64,10 +73,11 @@ interface StoppedProps {
   onResume: () => void;
   onOther: () => void;
   onShowResults: () => void;
+  lookup: CoverLookup;
 }
 
 /** 멈춘 이유(제목+설명), 지금까지의 진행, 이어서 하기 */
-export function StoppedScreen({ result, resetText, googleOn, canResume, googleConnect, spotifyLogin, onResume, onOther, onShowResults }: StoppedProps) {
+export function StoppedScreen({ result, resetText, googleOn, canResume, googleConnect, spotifyLogin, onResume, onOther, onShowResults, lookup }: StoppedProps) {
   const stop = result.stop;
   const total = result.tracks.length;
   const parts = progressParts(result.counts, total);
@@ -115,7 +125,7 @@ export function StoppedScreen({ result, resetText, googleOn, canResume, googleCo
     <>
       <div className="card">
         <div className="hero">
-          <Cover id={result.playlistId} size="sm" />
+          <Cover id={result.playlistId} images={lookup.coverOf(result.playlistId)} size="sm" />
           <div className="hero-text">
             <span className="t-body-strong">{result.name}</span>
             {total > 0 && (
@@ -123,6 +133,7 @@ export function StoppedScreen({ result, resetText, googleOn, canResume, googleCo
                 {parts.done} / {total}곡
               </span>
             )}
+            <SpotifyLink name={result.name} href={lookup.linkOf(result.playlistId)} />
           </div>
         </div>
         {total > 0 && <ProgressBar parts={parts} total={total} label="지금까지 진행" />}

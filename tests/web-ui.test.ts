@@ -9,12 +9,13 @@ import { SITE_URL } from "../src/web/config.ts";
 import { effectiveMethod } from "../src/web/playlists.ts";
 import { STOP_TEXT, STOP_TITLE, stopBody } from "../src/web/transfer-ui.tsx";
 import type { TransferApi } from "../src/web/use-transfer.ts";
-import { COVER_COUNT, Cover, coverIndex, progressParts } from "../src/web/ui.tsx";
+import { COVER_COUNT, Cover, SpotifyLink, coverIndex, progressParts } from "../src/web/ui.tsx";
 import type { RunResult } from "../src/transfer/engine.ts";
 import type { JobRecord } from "../src/transfer/store.ts";
 import { emptyCounts, emptyStats, type StopReason } from "../src/transfer/types.ts";
 
 const html = (el: Parameters<typeof renderToStaticMarkup>[0]) => renderToStaticMarkup(el);
+const noLookup = { coverOf: () => undefined, linkOf: () => undefined };
 
 describe("progressParts", () => {
   it("조각의 합이 total과 맞는다", () => {
@@ -68,6 +69,45 @@ describe("Cover", () => {
   });
 });
 
+describe("진짜 커버와 Spotify 로고", () => {
+  const images = [{ url: "https://i.scdn.co/image/big", width: 640 }, { url: "https://i.scdn.co/image/mid", width: 300 }, { url: "https://i.scdn.co/image/small", width: 60 }];
+  it("커버가 있으면 원본 그대로 img로, 빈 alt·no-referrer·lazy로 그린다", () => {
+    const h = html(createElement(Cover, { id: "abc", images, size: "md" }));
+    expect(h).toContain("<img");
+    expect(h).toContain('src="https://i.scdn.co/image/mid"');
+    expect(h).toContain('alt=""');
+    expect(h).toContain('referrerPolicy="no-referrer"'); // React가 속성 이름을 이 철자로 그린다(브라우저에서는 referrerpolicy 속성이 된다)
+    expect(h).toContain('loading="lazy"');
+    expect(h).toContain('draggable="false"');
+    expect(h).not.toContain("<svg");
+    expect(h).not.toContain("style=");
+  });
+  it("크기마다 요청하는 너비가 다르다(lg 288, run은 가장 큰 것)", () => {
+    expect(html(createElement(Cover, { id: "a", images, size: "lg" }))).toContain("image/mid");
+    expect(html(createElement(Cover, { id: "a", images, size: "run" }))).toContain("image/big");
+  });
+  it("커버가 없으면(없음·빈 목록) 지어낸 그림", () => {
+    for (const imgs of [undefined, []]) {
+      const h = html(createElement(Cover, { id: "abc", images: imgs }));
+      expect(h).toContain("<svg");
+      expect(h).not.toContain("<img");
+    }
+  });
+  it("SpotifyLink: 새 탭·rel·이름이 든 aria-label·로고 이미지", () => {
+    const h = html(createElement(SpotifyLink, { name: "내 목록", href: "https://open.spotify.com/playlist/x" }));
+    expect(h).toContain('rel="noreferrer noopener"');
+    expect(h).toContain('target="_blank"');
+    expect(h).toContain('aria-label="내 목록 — Spotify에서 열기"');
+    expect(h).toContain('alt="Spotify"');
+    expect(h).toContain("prefers-color-scheme: dark");
+  });
+  it("SpotifyLink: 주소가 없으면 링크 없이 로고만", () => {
+    const h = html(createElement(SpotifyLink, { name: "내 목록" }));
+    expect(h).not.toContain("<a ");
+    expect(h).toContain('alt="Spotify"');
+  });
+});
+
 describe("화면 렌더", () => {
   const connectProps = { inApp: true, loggedIn: false, myName: undefined, spotifyBusy: false, onSpotifyLogin: () => {}, googleOn: false, googleLoad: "loading" as const, googleReady: false, googleMsg: undefined, onGoogleConnect: () => {}, onGoogleRetryLoad: () => {}, onContinue: () => {}, privacyHref: "/privacy" };
   it("앱 안 브라우저 화면에 새 문구와 「주소 복사」", () => {
@@ -85,12 +125,12 @@ describe("화면 렌더", () => {
     expect(h).toContain("개인정보처리방침");
   });
   it("옮기는 중 화면에 설정·뒤로 버튼이 없고 시작 문구가 있다", () => {
-    const h = html(createElement(RunScreen, { progress: undefined, wakeOk: true, stopping: false, onStop: () => {} }));
+    const h = html(createElement(RunScreen, { progress: undefined, wakeOk: true, stopping: false, onStop: () => {}, lookup: noLookup }));
     expect(h).not.toContain("설정");
     expect(h).not.toContain("뒤로");
     expect(h).toContain("시작하는 중…");
     expect(h).toContain("멈추기");
-    expect(html(createElement(RunScreen, { progress: undefined, wakeOk: false, stopping: true, onStop: () => {} }))).toContain("멈추는 중…");
+    expect(html(createElement(RunScreen, { progress: undefined, wakeOk: false, stopping: true, onStop: () => {}, lookup: noLookup }))).toContain("멈추는 중…");
   });
 
   const result = (over: Partial<RunResult> = {}): RunResult => ({
@@ -108,7 +148,7 @@ describe("화면 렌더", () => {
     stats: emptyStats(),
     ...over,
   });
-  const resultProps = (r: RunResult) => ({ results: [r], reviews: {}, resolve: async () => undefined, retry: () => {}, canRetry: true, client: {} as never, google: undefined, reconnect: () => {}, detail: undefined, phoneDetail: false, onSelect: () => {}, onOther: () => {}, jobs: [] as JobRecord[], googleOn: true, onResume: () => {}, onExtrasRemoved: () => {} });
+  const resultProps = (r: RunResult) => ({ results: [r], reviews: {}, resolve: async () => undefined, retry: () => {}, canRetry: true, client: {} as never, google: undefined, reconnect: () => {}, detail: undefined, phoneDetail: false, onSelect: () => {}, onOther: () => {}, jobs: [] as JobRecord[], googleOn: true, onResume: () => {}, onExtrasRemoved: () => {}, lookup: noLookup });
   it("가져온 목록 결과는 「들어 있는 음원」", () => {
     const adopted = result({ job: { playlistId: "p1", channelId: "c", ytPlaylistId: "y", adopted: true, order: [], createdAt: 0, updatedAt: 0 } });
     expect(html(createElement(ResultScreen, resultProps(adopted)))).toContain("들어 있는 음원");
@@ -119,7 +159,7 @@ describe("화면 렌더", () => {
     expect(plain).toContain("진단 정보 복사");
   });
   it("멈춤 화면은 제목·설명·버튼을 보여 준다", () => {
-    const h = html(createElement(StoppedScreen, { result: result({ stop: "auth" }), resetText: "내일", googleOn: true, canResume: true, googleConnect: () => {}, spotifyLogin: () => {}, onResume: () => {}, onOther: () => {}, onShowResults: () => {} }));
+    const h = html(createElement(StoppedScreen, { result: result({ stop: "auth" }), resetText: "내일", googleOn: true, canResume: true, googleConnect: () => {}, spotifyLogin: () => {}, onResume: () => {}, onOther: () => {}, onShowResults: () => {}, lookup: noLookup }));
     expect(h).toContain(STOP_TITLE.auth);
     expect(h).toContain("Google 다시 연결");
     expect(h).toContain("이어서 옮기기");
@@ -139,7 +179,7 @@ describe("화면 렌더", () => {
   });
 
   const job = { playlistId: "p1", channelId: "c", ytPlaylistId: "y", adopted: true as const, order: [], createdAt: 0, updatedAt: 0 };
-  const stoppedProps = (r: RunResult, googleOn: boolean) => ({ result: r, resetText: "내일", googleOn, canResume: true, googleConnect: () => {}, spotifyLogin: () => {}, onResume: () => {}, onOther: () => {}, onShowResults: () => {} });
+  const stoppedProps = (r: RunResult, googleOn: boolean) => ({ result: r, resetText: "내일", googleOn, canResume: true, googleConnect: () => {}, spotifyLogin: () => {}, onResume: () => {}, onOther: () => {}, onShowResults: () => {}, lookup: noLookup });
   it("멈춤: 연결이 풀렸으면 이유와 상관없이 「Google 다시 연결」, 연결돼 있으면 이어서 옮기기만", () => {
     const off = html(createElement(StoppedScreen, stoppedProps(result({ stop: "quota" }), false)));
     expect(off).toContain("Google 다시 연결");
@@ -188,6 +228,51 @@ describe("화면 렌더", () => {
     expect(some).toContain("건너뜀");
     expect(some).toContain("중복");
     expect(some).toContain("아직 못 한 곡");
+  });
+});
+
+describe("Spotify 커버·로고가 화면에 나온다", () => {
+  const imgs = [{ url: "https://i.scdn.co/image/mid", width: 300 }];
+  const lookup = { coverOf: (id: string) => (id === "p1" ? imgs : undefined), linkOf: (id: string) => (id === "p1" ? "https://open.spotify.com/playlist/p1" : undefined) };
+  const mk = (over: Partial<RunResult> = {}): RunResult => ({ playlistId: "p1", name: "예시 목록", stop: "finished", counts: { ...emptyCounts(), added: 1 }, tracks: [{ id: "t1", title: "곡", artists: ["밴드"], durationMs: 1000, album: "앨범" }] as RunResult["tracks"], rows: [], skippedLocal: 0, repeats: 0, stats: emptyStats(), ...over });
+  const resProps = (results: RunResult[]) => ({ results, reviews: {}, resolve: async () => undefined, retry: () => {}, canRetry: true, client: {} as never, google: undefined, reconnect: () => {}, detail: undefined, phoneDetail: false, onSelect: () => {}, onOther: () => {}, jobs: [] as JobRecord[], googleOn: true, onResume: () => {}, onExtrasRemoved: () => {}, lookup });
+  it("결과: 목록이 하나면 진짜 커버와 열기 링크가 있는 로고", () => {
+    const h = html(createElement(ResultScreen, resProps([mk()])));
+    expect(h).toContain("image/mid");
+    expect(h).toContain('alt="Spotify"');
+    expect(h).toContain('aria-label="예시 목록 — Spotify에서 열기"');
+  });
+  it("결과: 목록이 여럿이면 요약은 그림+로고(링크 없음)이고 목록별 제목 줄에 「열기」", () => {
+    const h = html(createElement(ResultScreen, resProps([mk({ counts: { ...emptyCounts(), review: 1 } }), mk({ playlistId: "p2", name: "둘째", counts: { ...emptyCounts(), review: 1 } })])));
+    expect(h).not.toContain("image/mid");
+    expect(h).toContain("<svg");
+    expect(h).toContain('alt="Spotify"');
+    expect(h).toContain(">열기<");
+    expect(h).toContain('aria-label="예시 목록 — Spotify에서 열기"');
+    expect(h).not.toContain('aria-label="둘째 — Spotify에서 열기"'); // 주소를 모르는 목록은 링크가 없다
+  });
+  it("옮기는 중: 진짜 커버와 이름 아래 로고 링크", () => {
+    const progress = { playlistId: "p1", name: "예시 목록", total: 3, counts: emptyCounts(), searches: 0 } as unknown as Parameters<typeof RunScreen>[0]["progress"];
+    const h = html(createElement(RunScreen, { progress, wakeOk: true, stopping: false, onStop: () => {}, lookup }));
+    expect(h).toContain("image/mid");
+    expect(h).toContain('alt="Spotify"');
+    expect(h).toContain('aria-label="예시 목록 — Spotify에서 열기"');
+    // 시작하는 중(진행 정보 없음)에는 Spotify 내용이 없으니 로고도 없다
+    expect(html(createElement(RunScreen, { progress: undefined, wakeOk: true, stopping: false, onStop: () => {}, lookup }))).not.toContain('alt="Spotify"');
+  });
+  it("멈춤: 커버와 로고 링크", () => {
+    const h = html(createElement(StoppedScreen, { result: mk({ stop: "quota" }), resetText: "내일", googleOn: true, canResume: true, googleConnect: () => {}, spotifyLogin: () => {}, onResume: () => {}, onOther: () => {}, onShowResults: () => {}, lookup }));
+    expect(h).toContain("image/mid");
+    expect(h).toContain('alt="Spotify"');
+  });
+  it("플레이리스트 화면: 위에 로고 한 줄, 줄마다 커버와 「열기」, 끝내지 못한 옮기기 줄에도 「열기」", () => {
+    const transfer = { jobs: [{ playlistId: "a" }], storeOk: true, results: [], selectedIds: ["a"], nameOf: () => "내 목록", run: async () => {}, startPreview: async () => {} } as unknown as TransferApi;
+    const views = [{ id: "a", name: "내 목록", ownerId: "me", total: 5, selectable: true, url: "https://open.spotify.com/playlist/a", images: [{ url: "https://i.scdn.co/image/a1", width: 300 }] }];
+    const props = { active: "a" as const, load: { kind: "ready" as const, views }, views, selected: new Set(["a"]), onToggle: () => {}, songs: 5, unknown: 0, days: 1, transfer, googleOn: true, googleConnect: () => {}, reload: () => {}, goMethod: () => {}, goImport: () => {}, goResult: () => {} };
+    const h = html(createElement(PickScreen, props));
+    expect(h).toContain('alt="Spotify"');
+    expect(h).toContain("image/a1");
+    expect(h.split(">열기<").length - 1).toBe(2); // 끝내지 못한 옮기기 줄 + 목록 줄
   });
 });
 

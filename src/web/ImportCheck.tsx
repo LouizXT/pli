@@ -10,10 +10,10 @@ import type { MyPlaylist } from "../transfer/youtube.ts";
 import type { GoogleSession } from "./google.ts";
 import type { ImportDetail } from "./nav.ts";
 import { formatReset } from "./quota.ts";
-import type { SpotifyClient } from "./spotify-api.ts";
+import type { CoverImage, SpotifyClient } from "./spotify-api.ts";
 import { getStore, makeEngineDeps } from "./transfer-env.ts";
 import { Diagnostics, NEEDS_GOOGLE, SHOWS_CODE, STOP_TEXT, YT_WATCH, artistLine, fmtDur, lockManager } from "./transfer-ui.tsx";
-import { BottomBar, Button, Check, Cover, Dialog, DialogActions, DialogText, NavRow, Notice, ProgressBar, Split, partsOfCounts } from "./ui.tsx";
+import { BottomBar, Button, Check, Cover, Dialog, DialogActions, DialogText, NavRow, Notice, ProgressBar, SpotifyLink, Split, partsOfCounts } from "./ui.tsx";
 
 const HELP_URL = "https://support.google.com/youtubemusic/answer/14729358?hl=ko";
 
@@ -203,6 +203,9 @@ interface Props {
   /** 검사할 Spotify 플레이리스트 */
   playlistId: string;
   playlistName: string;
+  /** Spotify 커버와 열기 주소(없으면 그림·로고만) */
+  images?: readonly CoverImage[] | undefined;
+  url?: string | undefined;
   /** 저장돼 있는 작업(이 Spotify 목록에 하던 다른 작업이 있는지 알리는 데 쓴다) */
   jobs: JobRecord[];
   reconnect: () => void;
@@ -217,7 +220,7 @@ interface Props {
 }
 
 /** 내 YouTube 플레이리스트 고르기 → 검사(읽기만) → 결과 → 빠진 곡 넣기 확인 */
-export function ImportCheck({ client, google, playlistId, playlistName, jobs, reconnect, spotifyLogin, onStart, detail, phoneDetail, onSelect }: Props) {
+export function ImportCheck({ client, google, playlistId, playlistName, images, url, jobs, reconnect, spotifyLogin, onStart, detail, phoneDetail, onSelect }: Props) {
   const [lists, setLists] = useState<MyPlaylist[]>();
   const [picked, setPicked] = useState<string>();
   const [loading, setLoading] = useState(false);
@@ -410,11 +413,12 @@ export function ImportCheck({ client, google, playlistId, playlistName, jobs, re
   const left = (
     <>
       <div className="hero">
-        <Cover id={playlistId} size="lg" />
+        <Cover id={playlistId} images={images} size="lg" />
         <div className="hero-text">
           <span className="t-body-strong">{playlistName}</span>
           <span className="t-number">{c.matched}곡</span>
           <span className="muted small">{total}곡 중에 맞는 음원이에요</span>
+          <SpotifyLink name={playlistName} href={url} />
         </div>
       </div>
       {insp.stop ? (

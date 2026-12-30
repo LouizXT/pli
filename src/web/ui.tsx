@@ -1,5 +1,8 @@
-import { useEffect, useRef, type ButtonHTMLAttributes, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ButtonHTMLAttributes, type ReactNode } from "react";
 import { emptyCounts, type Counts } from "../transfer/types.ts";
+import blackLogo from "./assets/spotify-logo-black.svg";
+import whiteLogo from "./assets/spotify-logo-white.svg";
+import { pickCover, type CoverImage } from "./spotify-api.ts";
 import { ChevronLeft, ChevronRight, Check as CheckIcon, Info, Settings, TriangleAlert } from "./icons.tsx";
 
 // 화면을 만드는 작은 부품. 색·크기는 모두 styles.css의 클래스가 정한다(CSP 때문에 style 속성은 막대 비율에만 쓴다).
@@ -109,9 +112,10 @@ export function TopBar({ title, onBack, onSettings }: { title: string; onBack?: 
 /** 휴대폰에서는 화면 아래에 붙고, 두 칸에서는 칸 안의 평범한 영역이 된다. */
 export const BottomBar = ({ children, only }: { children: ReactNode; only?: "phone" }) => <div className={only ? `bottom-bar ${only}-only` : "bottom-bar"}>{children}</div>;
 
-/* ---------- 커버 자리 그림 ---------- */
+/* ---------- 플레이리스트 커버 ---------- */
 
-// Spotify 앨범 표지는 쓰지 않는다. 대신 지어낸 추상 그림 6가지 중 하나를 플레이리스트 id로 골라 자리를 채운다.
+// 진짜 Spotify 커버를 원본 그대로(자르지·늘리지·덮지·흐리지 않고) 보여 준다. 커버가 없거나(빈 목록·허용하지 않은 이미지 서버·이전에
+// 하던 목록) 읽기에 실패하면, 지어낸 추상 그림 6가지 중 하나를 플레이리스트 id로 골라 자리를 채운다.
 const ARTS: readonly ReactNode[] = [
   <>
     <rect width="96" height="96" fill="#1E2A44" />
@@ -163,11 +167,79 @@ export function coverIndex(id: string): number {
   return h % COVER_COUNT;
 }
 
-export function Cover({ id, size = "md", className }: { id: string; size?: "sm" | "md" | "lg" | "run"; className?: string }) {
+/** 크기별로 요청할 너비(px). 옮기는 중(run)은 가장 큰 것을 쓴다. */
+const COVER_PX: Record<"sm" | "md" | "lg" | "run", number> = { sm: 168, md: 168, lg: 288, run: Infinity };
+
+interface CoverProps {
+  id: string;
+  /** Spotify가 준 커버. 없으면 지어낸 그림 */
+  images?: readonly CoverImage[] | undefined;
+  size?: "sm" | "md" | "lg" | "run";
+  className?: string;
+}
+
+export function Cover({ id, images, size = "md", className }: CoverProps) {
+  // 읽기에 실패한 주소는 기억해서 다시 쓰지 않는다(다시 불러와 주소가 바뀌면 새로 시도한다).
+  const [failed, setFailed] = useState<ReadonlySet<string>>(() => new Set());
+  const pick = pickCover(images?.filter((i) => !failed.has(i.url)), COVER_PX[size]);
+  const cls = `cover cover-${size}${className ? ` ${className}` : ""}`;
+  if (pick) {
+    return (
+      <img
+        className={`${cls} cover-photo`}
+        src={pick.url}
+        alt=""
+        loading="lazy"
+        decoding="async"
+        referrerPolicy="no-referrer"
+        draggable={false}
+        onError={() => setFailed((f) => new Set(f).add(pick.url))}
+      />
+    );
+  }
   return (
-    <svg className={`cover cover-${size}${className ? ` ${className}` : ""}`} viewBox="0 0 96 96" aria-hidden="true" focusable="false" data-art={coverIndex(id)}>
+    <svg className={cls} viewBox="0 0 96 96" aria-hidden="true" focusable="false" data-art={coverIndex(id)}>
       {ARTS[coverIndex(id)]}
     </svg>
+  );
+}
+
+/* ---------- Spotify 로고와 링크 ---------- */
+
+/** 공식 전체 로고(아이콘+글자). 밝은 화면엔 검정, 어두운 화면엔 흰색이고 너비 80px, 색·비율은 바꾸지 않는다. 커버 위에 겹치지 않는다. */
+export function SpotifyLogo() {
+  return (
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcSet={whiteLogo} />
+      <img className="spotify-logo" src={blackLogo} alt="Spotify" width={80} height={22} draggable={false} />
+    </picture>
+  );
+}
+
+/** 로고 한 줄(링크 아님). 둘레 여백은 로고 아이콘 높이의 절반이다. */
+export const SpotifyMark = () => (
+  <div className="logo-line">
+    <SpotifyLogo />
+  </div>
+);
+
+/** 그 플레이리스트를 Spotify에서 여는 로고 링크. 주소가 없으면 링크 없이 로고만 보인다. */
+export function SpotifyLink({ name, href }: { name: string; href?: string | undefined }) {
+  if (!href) return <SpotifyMark />;
+  return (
+    <a className="spotify-link" href={href} target="_blank" rel="noreferrer noopener" aria-label={`${name} — Spotify에서 열기`}>
+      <SpotifyLogo />
+    </a>
+  );
+}
+
+/** 줄 오른쪽 끝의 짧은 링크. 눈에는 "열기", 읽어 주는 이름에는 플레이리스트 이름을 넣는다. */
+export function OpenLink({ name, url }: { name: string; url?: string | undefined }) {
+  if (!url) return null;
+  return (
+    <a className="open" href={url} target="_blank" rel="noreferrer noopener" aria-label={`${name} — Spotify에서 열기`}>
+      열기
+    </a>
   );
 }
 

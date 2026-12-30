@@ -226,7 +226,10 @@ export function App() {
   const selectResult = (d: ResultDetail) => (isWide() ? nav.replace({ screen: "result", detail: d }) : nav.push({ screen: "detail", detail: d }));
   const selectImport = (d: ImportDetail) => (isWide() ? nav.replace({ screen: "import", detail: d }) : nav.push({ screen: "detail", detail: d }));
 
+  // Spotify가 준 커버와 열기 주소는 지금 읽어 둔 목록에서만 찾는다(저장하지 않는다. 목록에 없으면 그림만 보인다).
+  const lookup = { coverOf: (id: string) => views.find((v) => v.id === id)?.images, linkOf: (id: string) => views.find((v) => v.id === id)?.url };
   const importId = transfer.selectedIds[0];
+  const importView = views.find((v) => v.id === importId);
   const resultDetail: ResultDetail | undefined = detail && isResultDetail(detail) ? detail : undefined;
   const importDetail: ImportDetail | undefined = detail && isImportDetail(detail) ? detail : undefined;
   const showResult = screen === "result" || (screen === "detail" && !!resultDetail);
@@ -302,6 +305,8 @@ export function App() {
           <PreviewScreen
             playlistId={importId ?? ""}
             playlistName={transfer.nameOf(importId ?? "")}
+            images={importView?.images}
+            url={importView?.url}
             songs={songs}
             result={transfer.preview}
             resetText={transfer.resetText()}
@@ -320,6 +325,8 @@ export function App() {
             google={google}
             playlistId={importId}
             playlistName={transfer.nameOf(importId)}
+            images={importView?.images}
+            url={importView?.url}
             jobs={transfer.jobs}
             reconnect={googleConnect}
             spotifyLogin={() => void spotifyLogin()}
@@ -331,7 +338,7 @@ export function App() {
           />
         )}
 
-        {screen === "run" && <RunScreen progress={transfer.progress} wakeOk={transfer.wakeOk} stopping={transfer.stopping} onStop={transfer.abort} />}
+        {screen === "run" && <RunScreen progress={transfer.progress} wakeOk={transfer.wakeOk} stopping={transfer.stopping} onStop={transfer.abort} lookup={lookup} />}
 
         {screen === "stopped" && transfer.stopped && (
           <StoppedScreen
@@ -344,6 +351,7 @@ export function App() {
             onResume={() => void transfer.run(transfer.jobs.map((j) => j.playlistId))}
             onOther={() => nav.push({ screen: "playlists" })}
             onShowResults={() => nav.push({ screen: "result" })}
+            lookup={lookup}
           />
         )}
 
@@ -365,6 +373,7 @@ export function App() {
             googleOn={googleOn}
             onResume={() => void transfer.run(transfer.results.filter((r) => transfer.jobs.some((j) => j.playlistId === r.playlistId)).map((r) => r.playlistId))}
             onExtrasRemoved={transfer.dropExtras}
+            lookup={lookup}
           />
         )}
 

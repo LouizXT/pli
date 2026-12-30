@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { isInAppBrowser } from "../src/web/browser.ts";
 import { GOOGLE_SCOPE } from "../src/web/config.ts";
 import { CSP, CSP_DIRECTIVES } from "../scripts/csp.ts";
+import { SPOTIFY_IMAGE_HOSTS } from "../src/web/cover-hosts.ts";
 import { createGoogleSession, loadGoogleScript, type GisLike, type GisTokenResponse } from "../src/web/google.ts";
 import { estimateDays, sanitizeSelection, toView, toViews, totalSongs } from "../src/web/playlists.ts";
 import { nextPacificMidnight } from "../src/web/quota.ts";
@@ -215,5 +216,16 @@ describe("CSP", () => {
     expect(CSP_DIRECTIVES["connect-src"]).toContain("https://accounts.google.com/gsi/");
     expect(CSP).not.toMatch(/unsafe-|\*|https:(?!\/)|data:.*script/);
     expect(CSP_DIRECTIVES["script-src"]?.join(" ")).not.toContain("unsafe");
+  });
+});
+
+describe("CSP img-src", () => {
+  it("자기 자신·data: 말고는 Spotify 이미지 서버 상수와 정확히 같고 와일드카드가 없다", () => {
+    const img = CSP_DIRECTIVES["img-src"] ?? [];
+    expect(img.slice(0, 2)).toEqual(["'self'", "data:"]);
+    expect(img.slice(2)).toEqual(SPOTIFY_IMAGE_HOSTS.map((h) => `https://${h}`));
+    expect(img.join(" ")).not.toContain("*");
+    expect(SPOTIFY_IMAGE_HOSTS).toHaveLength(4);
+    for (const h of SPOTIFY_IMAGE_HOSTS) expect(h).toMatch(/^[a-z0-9.-]+$/);
   });
 });

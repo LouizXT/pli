@@ -5,23 +5,13 @@ import { SONGS_PER_DAY, effectiveMethod, type MoveMethod, type PlaylistView } fr
 import { formatReset } from "./quota.ts";
 import { RunConfirm } from "./RunConfirm.tsx";
 import type { TransferApi } from "./use-transfer.ts";
-import { BottomBar, Button, Check, Cover, NavRow, Notice, SkeletonRow, Split } from "./ui.tsx";
+import { BottomBar, Button, Check, Cover, NavRow, Notice, OpenLink, SkeletonRow, SpotifyLink, SpotifyMark, Split } from "./ui.tsx";
 
 export type Load =
   | { kind: "idle" }
   | { kind: "loading" }
   | { kind: "error"; message: string }
   | { kind: "ready"; views: PlaylistView[]; myName?: string };
-
-/** 줄 오른쪽 끝의 짧은 링크. 눈에는 "열기", 읽어 주는 이름에는 플레이리스트 이름을 넣는다. */
-function OpenLink({ view }: { view: PlaylistView }) {
-  if (!view.url) return null;
-  return (
-    <a className="open" href={view.url} target="_blank" rel="noreferrer noopener" aria-label={`${view.name} — Spotify에서 열기`}>
-      열기
-    </a>
-  );
-}
 
 const countText = (v: PlaylistView) => (v.total === undefined ? "곡 수 모름" : `${v.total}곡`);
 
@@ -88,8 +78,12 @@ export function PickScreen(p: Props) {
     { id: "preview", title: `먼저 ${PREVIEW_COUNT}곡만 찾아보기`, desc: `YouTube에는 아무것도 넣지 않아요. 못 찾은 곡을 더 찾아서 곡마다 최대 3번, 검색을 최대 ${PREVIEW_COUNT * 3}회 써요.`, needsOne: true },
   ];
 
+  const viewOf = (id: string) => views.find((v) => v.id === id);
+  const first = count === 1 ? viewOf(transfer.selectedIds[0] ?? "") : undefined;
+
   const left = (
     <>
+      <SpotifyMark />
       {!transfer.storeOk && (
         <Notice tone="danger" role="alert">
           이 브라우저에서는 진행 상태를 저장할 수 없어서 옮길 수 없어요. 이 사이트가 다른 탭에 열려 있으면 닫고 새로고침하거나, 사생활 보호 모드를 끄고 다시 열어 주세요.
@@ -100,12 +94,16 @@ export function PickScreen(p: Props) {
         <div className="card">
           <strong className="t-body-strong">끝내지 못한 옮기기가 있어요.</strong>
           <ul className="job-list">
-            {transfer.jobs.map((j) => (
-              <li key={j.playlistId}>
-                <Cover id={j.playlistId} size="sm" />
-                <span className="name">{transfer.nameOf(j.playlistId)}</span>
-              </li>
-            ))}
+            {transfer.jobs.map((j) => {
+              const v = viewOf(j.playlistId);
+              return (
+                <li key={j.playlistId}>
+                  <Cover id={j.playlistId} images={v?.images} size="sm" />
+                  <span className="name">{transfer.nameOf(j.playlistId)}</span>
+                  {v && <OpenLink name={v.name} url={v.url} />}
+                </li>
+              );
+            })}
           </ul>
           {needGoogle ? (
             <>
@@ -161,13 +159,13 @@ export function PickScreen(p: Props) {
               <li key={v.id} className={`prow${selected.has(v.id) ? " selected" : ""}`}>
                 <label className="prow-main">
                   <Check checked={selected.has(v.id)} onChange={() => p.onToggle(v.id)} />
-                  <Cover id={v.id} size="md" />
+                  <Cover id={v.id} images={v.images} size="md" />
                   <span className="prow-text">
                     <span className="name">{v.name}</span>
                     <span className="muted small">{countText(v)}</span>
                   </span>
                 </label>
-                <OpenLink view={v} />
+                <OpenLink name={v.name} url={v.url} />
               </li>
             ))}
           </ul>
@@ -185,7 +183,7 @@ export function PickScreen(p: Props) {
                 {others.map((v) => (
                   <li key={v.id} className="prow unavailable">
                     <span className="prow-main">
-                      <Cover id={v.id} size="md" />
+                      <Cover id={v.id} images={v.images} size="md" />
                       <span className="prow-text">
                         <span className="name">{v.name}</span>
                         <span className="muted small">
@@ -194,7 +192,7 @@ export function PickScreen(p: Props) {
                         </span>
                       </span>
                     </span>
-                    <OpenLink view={v} />
+                    <OpenLink name={v.name} url={v.url} />
                   </li>
                 ))}
               </ul>
@@ -218,10 +216,12 @@ export function PickScreen(p: Props) {
     <>
       {count > 0 && (
         <div className="hero phone-only">
-          <Cover id={transfer.selectedIds[0] ?? ""} size="md" />
+          {/* 여러 개를 골랐으면 첫 목록의 커버 대신 그림을 쓴다(글이 한 목록을 가리키지 않으므로) */}
+          <Cover id={transfer.selectedIds[0] ?? ""} images={first?.images} size="md" />
           <div className="hero-text">
-            <span className="name">{count === 1 ? (views.find((v) => v.id === transfer.selectedIds[0])?.name ?? "") : `${count}개`}</span>
+            <span className="name">{first ? first.name : `${count}개`}</span>
             <span className="muted small">{count === 1 ? (songs > 0 ? `${songs}곡` : "곡 수 모름") : `${count}개 · ${songs}곡`}</span>
+            <SpotifyLink name={first?.name ?? ""} href={first?.url} />
           </div>
         </div>
       )}

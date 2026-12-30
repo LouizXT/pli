@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { SpotifyRetryError, beginSpotifyLogin, completeSpotifyLogin, refreshSpotify } from "../src/web/spotify-auth.ts";
-import { SpotifyAuthError, createSpotifyClient, parsePlaylistPage } from "../src/web/spotify-api.ts";
+import { SpotifyAuthError, createSpotifyClient, parseImages, parsePlaylistPage, pickCover } from "../src/web/spotify-api.ts";
 import { KEYS, loadTokens, saveTokens } from "../src/web/store.ts";
 import { fakeFetch, json, makeDeps } from "./web-helpers.ts";
 
@@ -236,5 +236,63 @@ describe("localStorage", () => {
     } finally {
       Reflect.deleteProperty(globalThis, "localStorage");
     }
+  });
+});
+
+describe("플레이리스트 커버", () => {
+  it("허용한 이미지 서버의 https 주소만 받는다", () => {
+    const ok = ["https://i.scdn.co/image/a", "https://mosaic.scdn.co/640/x", "https://image-cdn-ak.spotifycdn.com/i/b", "https://image-cdn-fa.spotifycdn.com/i/c"];
+    expect(parseImages(ok.map((url) => ({ url, width: 300 })))).toHaveLength(4);
+    const bad = [
+      "http://i.scdn.co/image/a",
+      "https://i.scdn.co.example.com/image/a",
+      "https://evil.example.com/i.scdn.co/a",
+      "https://user:pw@i.scdn.co/image/a",
+      "https://i.scdn.co:8443/image/a",
+      "https://xi.scdn.co/image/a",
+      "not a url",
+      "",
+    ];
+    expect(parseImages(bad.map((url) => ({ url })))).toEqual([]);
+  });
+  it("문자열이 아닌 값·배열이 아닌 images는 조용히 버린다", () => {
+    expect(parseImages(undefined)).toEqual([]);
+    expect(parseImages("https://i.scdn.co/a")).toEqual([]);
+    expect(parseImages({ url: "https://i.scdn.co/a" })).toEqual([]);
+    expect(parseImages([null, 5, "x", { url: 5 }, { url: null }, { width: 3 }, ["https://i.scdn.co/a"]])).toEqual([]);
+  });
+  it("너비가 null·숫자가 아니면 너비 없이 받는다", () => {
+    expect(parseImages([{ url: "https://i.scdn.co/a", width: null }, { url: "https://i.scdn.co/b", width: "300" }, { url: "https://i.scdn.co/c", width: 0 }, { url: "https://i.scdn.co/d", width: 64 }])).toEqual([
+      { url: "https://i.scdn.co/a" },
+      { url: "https://i.scdn.co/b" },
+      { url: "https://i.scdn.co/c" },
+      { url: "https://i.scdn.co/d", width: 64 },
+    ]);
+  });
+  it("목록 응답에서 images를 읽고, 0장이면 필드를 넣지 않는다", () => {
+    const r = parsePlaylistPage({
+      items: [
+        { id: "a", name: "A", owner: { id: "me" }, images: [{ url: "https://i.scdn.co/a", width: null }, { url: "https://evil.example.com/b" }] },
+        { id: "b", name: "B", owner: { id: "me" }, images: [] },
+        { id: "c", name: "C", owner: { id: "me" }, images: null },
+        { id: "d", name: "D", owner: { id: "me" }, images: [{ url: "http://i.scdn.co/x" }] },
+      ],
+    });
+    expect(r.items[0]?.images).toEqual([{ url: "https://i.scdn.co/a" }]);
+    for (const i of r.items.slice(1)) expect("images" in i).toBe(false);
+  });
+  it("pickCover: 너비가 px 이상인 것 중 가장 작은 것, 없으면 가장 큰 것", () => {
+    const imgs = [{ url: "L", width: 640 }, { url: "M", width: 300 }, { url: "S", width: 60 }];
+    expect(pickCover(imgs, 168)?.url).toBe("M");
+    expect(pickCover(imgs, 288)?.url).toBe("M");
+    expect(pickCover(imgs, 301)?.url).toBe("L");
+    expect(pickCover(imgs, 50)?.url).toBe("S");
+    expect(pickCover(imgs, 1000)?.url).toBe("L");
+    expect(pickCover(imgs, Infinity)?.url).toBe("L");
+  });
+  it("pickCover: 너비를 모르면 첫 장, 비어 있으면 없음", () => {
+    expect(pickCover([{ url: "A" }, { url: "B" }], 168)?.url).toBe("A");
+    expect(pickCover([], 168)).toBeUndefined();
+    expect(pickCover(undefined, 168)).toBeUndefined();
   });
 });
