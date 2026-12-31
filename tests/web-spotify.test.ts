@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { SpotifyRetryError, beginSpotifyLogin, completeSpotifyLogin, refreshSpotify } from "../src/web/spotify-auth.ts";
-import { SpotifyAuthError, createSpotifyClient, parseImages, parsePlaylistPage, pickCover } from "../src/web/spotify-api.ts";
+import { SpotifyApiError, SpotifyAuthError, createSpotifyClient, parseImages, parsePlaylistPage, pickCover, playlistLoadErrorMessage } from "../src/web/spotify-api.ts";
 import { KEYS, loadTokens, saveTokens } from "../src/web/store.ts";
 import { fakeFetch, json, makeDeps } from "./web-helpers.ts";
 
@@ -294,5 +294,36 @@ describe("플레이리스트 커버", () => {
     expect(pickCover([{ url: "A" }, { url: "B" }], 168)?.url).toBe("A");
     expect(pickCover([], 168)).toBeUndefined();
     expect(pickCover(undefined, 168)).toBeUndefined();
+  });
+});
+
+describe("플레이리스트 읽기 실패 안내", () => {
+  const generic = "플레이리스트를 불러오지 못했어요. 잠시 뒤 다시 시도해 주세요.";
+
+  it("403이면 등록 안내를 하고 저장된 토큰은 그대로 둔다", async () => {
+    const f = fakeFetch([json({ error: { message: "secret detail" } }, 403)]);
+    const deps = makeDeps(f.fn);
+    const tokens = { accessToken: "acc-1", refreshToken: "ref-1", expiresAt: 10_000_000 };
+    saveTokens(deps.storage, tokens);
+    const err = await createSpotifyClient(deps).get("/me").then(() => undefined, (e: unknown) => e);
+    expect(err).toBeInstanceOf(SpotifyApiError);
+    const msg = playlistLoadErrorMessage(err);
+    expect(msg).toBe("이 Spotify 계정은 아직 등록되지 않았을 수 있어요. 사이트 주인에게 등록을 요청해 주세요. (오류 403)");
+    expect(msg).not.toContain("secret");
+    expect(loadTokens(deps.storage)).toEqual(tokens);
+  });
+
+  it("429·500은 실제 번호를 붙인다", () => {
+    expect(playlistLoadErrorMessage(new SpotifyApiError(429))).toBe(`${generic} (오류 429)`);
+    expect(playlistLoadErrorMessage(new SpotifyApiError(500))).toBe(`${generic} (오류 500)`);
+  });
+
+  it("status 0이거나 네트워크 오류면 번호 없이 안내한다", () => {
+    expect(playlistLoadErrorMessage(new SpotifyApiError(0))).toBe(generic);
+    expect(playlistLoadErrorMessage(new TypeError("network"))).toBe(generic);
+  });
+
+  it("SpotifyRetryError는 연결 문제 안내를 한다", () => {
+    expect(playlistLoadErrorMessage(new SpotifyRetryError())).toBe("일시적인 문제로 Spotify에 연결하지 못했어요. 로그인은 그대로예요. 잠시 뒤 다시 시도해 주세요.");
   });
 });

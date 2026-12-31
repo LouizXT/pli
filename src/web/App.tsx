@@ -11,8 +11,8 @@ import { PreviewScreen } from "./PreviewScreen.tsx";
 import { ResultScreen } from "./ResultScreen.tsx";
 import { RunScreen, StoppedScreen } from "./RunScreen.tsx";
 import { SettingsScreen } from "./SettingsScreen.tsx";
-import { SpotifyAuthError, createSpotifyClient, fetchAllPlaylists, fetchMe } from "./spotify-api.ts";
-import { SpotifyRetryError, beginSpotifyLogin, type AuthDeps } from "./spotify-auth.ts";
+import { SpotifyAuthError, createSpotifyClient, fetchAllPlaylists, fetchMe, playlistLoadErrorMessage } from "./spotify-api.ts";
+import { beginSpotifyLogin, type AuthDeps } from "./spotify-auth.ts";
 import { clearTokens, loadTokens, wipeAll } from "./store.ts";
 import { clearTransferData } from "./transfer-env.ts";
 import { Notice, TopBar } from "./ui.tsx";
@@ -111,10 +111,8 @@ export function App() {
         setLoggedIn(false);
         setLoad({ kind: "idle" });
         setNotice({ text: "Spotify 로그인이 풀렸어요. 다시 로그인해 주세요.", screen: "connect" });
-      } else if (e instanceof SpotifyRetryError) {
-        setLoad({ kind: "error", message: "일시적인 문제로 Spotify에 연결하지 못했어요. 로그인은 그대로예요. 잠시 뒤 다시 시도해 주세요." });
       } else {
-        setLoad({ kind: "error", message: "플레이리스트를 불러오지 못했어요. 잠시 뒤 다시 시도해 주세요." });
+        setLoad({ kind: "error", message: playlistLoadErrorMessage(e) });
       }
     }
   }, [client]);

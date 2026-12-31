@@ -1,5 +1,5 @@
 import { SPOTIFY_IMAGE_HOSTS } from "./cover-hosts.ts";
-import { refreshSpotify, type AuthDeps } from "./spotify-auth.ts";
+import { SpotifyRetryError, refreshSpotify, type AuthDeps } from "./spotify-auth.ts";
 import { clearTokens, loadTokens } from "./store.ts";
 
 const API = "https://api.spotify.com/v1";
@@ -18,6 +18,17 @@ export class SpotifyApiError extends Error {
     super(`Spotify 요청이 실패했어요 (${status}).`);
     this.status = status;
   }
+}
+
+/**
+ * 목록 읽기 실패를 원인별 안내 문구로 바꾼다(번호만 보이고 응답 본문·계정 정보는 쓰지 않는다).
+ * 403: 개발 모드 앱은 등록하지 않은 계정이 로그인돼도 API가 403을 준다. 주인의 Premium이 끊겨도 403이라 "없을 수 있어요"로만 말한다.
+ */
+export function playlistLoadErrorMessage(e: unknown): string {
+  if (e instanceof SpotifyRetryError) return "일시적인 문제로 Spotify에 연결하지 못했어요. 로그인은 그대로예요. 잠시 뒤 다시 시도해 주세요.";
+  if (e instanceof SpotifyApiError && e.status === 403) return "이 Spotify 계정은 아직 등록되지 않았을 수 있어요. 사이트 주인에게 등록을 요청해 주세요. (오류 403)";
+  const base = "플레이리스트를 불러오지 못했어요. 잠시 뒤 다시 시도해 주세요.";
+  return e instanceof SpotifyApiError && e.status > 0 ? `${base} (오류 ${e.status})` : base;
 }
 
 export interface GetOptions {
